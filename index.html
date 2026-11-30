@@ -415,7 +415,7 @@ body.desktop-stage-fullscreen #broadcast-idle{display:none!important}body.deskto
 .toolbar-button-group .toolbar-arrow{width:24px;padding:0;font-size:13px;color:#aaa}
 .toolbar-share-group{gap:0}.toolbar-share-group button:first-child{min-width:210px;border-radius:17px 0 0 17px;background:#f2f2f2;color:#141414;font-size:15px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:10px}.toolbar-share-group .toolbar-arrow{width:36px;border-radius:0 17px 17px 0;background:#f2f2f2;color:#222}
 .toolbar-control small{font-size:12px;color:#9a9a9a;white-space:nowrap}.toolbar-icon-button{width:54px;padding:0;font-size:21px}
-.room-toolbar .toolbar-button-group #quick-mic.mic-active{background:#40363a;color:#ff7373}.toolbar-button-group #quick-screen:disabled{opacity:.55}
+.room-toolbar .toolbar-button-group #quick-mic.mic-active{background:#ececec;color:#111}.toolbar-button-group #quick-screen:disabled{opacity:.55}
 .toolbar-popover{position:absolute;z-index:25;bottom:calc(100% + 9px);right:12px;display:flex;align-items:center;gap:8px;padding:10px;background:#202020;border:1px solid #393939;border-radius:13px;box-shadow:0 10px 34px #0009}.toolbar-popover[hidden]{display:none}.toolbar-popover span{font-size:12px;color:#bbb;padding:0 6px}.toolbar-popover button{min-height:36px;padding:0 10px;border-radius:9px;background:#303030;color:#eee;border:1px solid #444}.toolbar-popover button[data-reaction]{width:38px;padding:0;font-size:17px}.toolbar-more-menu{right:64px;flex-direction:column;align-items:stretch;min-width:220px}.toolbar-more-menu button{text-align:left}.toolbar-mic-menu{left:20px;right:auto;max-width:300px}
 @media(max-width:720px){.room-toolbar{gap:7px;padding:8px;min-height:74px}.toolbar-button-group button,.toolbar-icon-button{height:46px;min-height:46px;border-radius:14px}.toolbar-mic-control .toolbar-button-group button,.toolbar-icon-button{width:46px}.toolbar-share-group button:first-child{min-width:150px;font-size:13px}.toolbar-share-group .toolbar-arrow{width:28px}.toolbar-control small{font-size:10px}.toolbar-more-menu{right:8px}.toolbar-mic-menu{left:8px}}
 
@@ -770,7 +770,7 @@ body.desktop-stage-fullscreen.watching-stream .room-main>#broadcast-canvas,body.
           <button class="toolbar-stop" id="quick-stop" type="button" style="display:none"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ws-icon-stop"/></svg><span>Encerrar transmissão</span></button>
           <button id="quick-source" type="button"><svg class="ui-icon " viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ws-icon-video"/></svg><span>Outra fonte de vídeo</span></button>
         </div>
-        <div class="toolbar-popover toolbar-mic-menu" id="quick-mic-popover" hidden><span>Microfone para a próxima captura</span><select id="ws-mic" aria-label="Microfone"><option value="">Padrão do sistema</option></select><span id="ws-device-status"></span></div>
+        <div class="toolbar-popover toolbar-mic-menu" id="quick-mic-popover" hidden><span>Entrada do microfone</span><select id="ws-mic" aria-label="Microfone"><option value="">Padrão do sistema</option></select><span id="ws-device-status"></span></div>
         <button class="toolbar-exit" id="quick-exit" aria-label="Sair da sala" type="button"><svg viewBox="0 0 24 24" class="exit-svg"><path d="M10 17l5-5-5-5m5 5H3m8-9h8a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-8"/></svg><span>Sair da sala</span></button>
       </nav>
       <input id="source-file" type="file" accept="video/*" aria-label="Escolher arquivo de vídeo">
@@ -999,13 +999,15 @@ musBtn.onclick=()=>{if(bgm.paused){userPaused=false;bgm.play().catch(()=>{})}els
 const METERED_PUBLISHABLE_KEY='pk_live_726fb0a89e31f0909c1a184a50e07dade2b20e5d';
 let space=null,peer=null,peerReady=false,members={},remoteStreams={},watching=null;
 let myStream=null,sharing=false,joinGeneration=0,joinTimeoutTimer=null,chatMessages=[],sourceVideo=null,sourceObjectUrl=null,micStream=null,micActive=false;
+let broadcastAudio=null,micRequest=0;
 
 /* ---------- sala com sinalização Realtime da Metered ---------- */
-const state=()=>({t:'hello',name:nome(),sharing,watching,audio:!!(myStream&&myStream.getAudioTracks().some(t=>t.enabled)),avatar:profileAvatar,bio:profileBio});
+const state=()=>({t:'hello',name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
 function sendState(){if(peer&&peer.state==='joined')peer.send(state()).catch(e=>console.warn('Não foi possível atualizar presença:',e))}
 function bcast(){sendState();renderAll()}
 function attachRemoteStream(id,stream){
   const v=$('#v');
+  if(v.srcObject===stream)return;
   v.srcObject=stream;v.playsInline=true;
   startPlayerAudio(v);
   msg('Transmissão conectada.');
@@ -1137,7 +1139,8 @@ async function restartConnection(){
 function teardown(){
   clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;joinGeneration++;
   $('#retry-connect').style.display='none';
-  if(myStream)stop();leaveWatch();members={};remoteStreams={};peerReady=false;
+  if(myStream)stop();else releaseMicrophone();
+  leaveWatch();members={};remoteStreams={};peerReady=false;
   const old=peer;peer=null;
   if(old)old.close().catch(()=>{});
 }
@@ -1147,21 +1150,85 @@ function back(){
   teardown();space=null;entering=false;
   showG('#space',false);showG('#home',true);loadGroups();showHomePage();startMusic();
 }
+function sourceAudioTracks(){
+  return (broadcastAudio?.sourceTracks||myStream?.getAudioTracks()||[])
+    .filter(track=>track.readyState==='live'&&!micStream?.getAudioTracks().includes(track));
+}
+function hasOutgoingAudio(){
+  return !!myStream&&(sourceAudioTracks().some(track=>track.enabled)||
+    !!micStream?.getAudioTracks().some(track=>track.readyState==='live'&&track.enabled));
+}
+function openBroadcastAudio(stream){
+  const context=new AudioContext({latencyHint:'interactive'});
+  try{
+    const destination=context.createMediaStreamDestination();
+    const sourceTracks=stream.getAudioTracks();
+    for(const track of sourceTracks){
+      if(track.readyState==='live')context.createMediaStreamSource(new MediaStream([track])).connect(destination);
+    }
+    const mix={context,destination,sourceTracks,microphone:null};
+    if(micStream){
+      mix.microphone=context.createMediaStreamSource(micStream);
+      mix.microphone.connect(destination);
+    }
+    context.resume().catch(()=>{});
+    const [track]=destination.stream.getAudioTracks();
+    stream.addTrack(track);
+    for(const original of sourceTracks)stream.removeTrack(original);
+    return mix;
+  }catch(error){
+    context.close().catch(()=>{});
+    throw error;
+  }
+}
+function closeBroadcastAudio(){
+  const mix=broadcastAudio;
+  broadcastAudio=null;
+  if(!mix)return;
+  mix.sourceTracks.forEach(track=>track.stop());
+  mix.context.close().catch(()=>{});
+}
+function updateMicrophoneButton(){
+  const button=$('#quick-mic');
+  button.setAttribute('aria-label',micActive?'Silenciar microfone':'Ativar microfone');
+  button.setAttribute('aria-pressed',String(micActive));
+  button.classList.toggle('mic-active',micActive);
+  button.classList.toggle('mic-muted',!micActive);
+}
+function releaseMicrophone(){
+  micRequest++;
+  if(broadcastAudio?.microphone){
+    broadcastAudio.microphone.disconnect();
+    broadcastAudio.microphone=null;
+  }
+  micStream?.getTracks().forEach(track=>track.stop());
+  micStream=null;micActive=false;
+  $('#quick-mic').disabled=!navigator.mediaDevices?.getUserMedia;
+  updateMicrophoneButton();
+}
 async function publishStream(stream,label){
-  if(micStream&&micActive){const track=micStream.getAudioTracks()[0];if(track&&!stream.getTracks().some(t=>t.id===track.id))stream.addTrack(track)}
   if(!peer||peer.state!=='joined'){
     stream.getTracks().forEach(t=>t.stop());myStream=null;sharing=false;stopDesktopAppAudio();
     msg('A sala ainda não conectou. Aguarde ou use “Tentar reconectar”.');$('#retry-connect').style.display='inline-flex';return false;
   }
+  const publisher=peer;
   leaveWatch();myStream=stream;sharing=true;
   const videoTrack=stream.getVideoTracks()[0];if(videoTrack)videoTrack.onended=stop;
-  await applyStreamQuality();
-  try{peer.addStream(stream,{role:'screen',label})}
-  catch(e){stream.getTracks().forEach(t=>t.stop());myStream=null;sharing=false;stopDesktopAppAudio();msg('Não foi possível iniciar a transmissão: '+errT(e));return false}
+  try{
+    broadcastAudio=openBroadcastAudio(stream);
+    await applyStreamQuality();
+    if(myStream!==stream)return false;
+    if(peer!==publisher||publisher.state!=='joined')throw new Error('A conexão com a sala mudou.');
+    publisher.addStream(stream,{role:'screen',label});
+  }catch(e){
+    if(myStream===stream)stop();
+    msg('Não foi possível iniciar a transmissão: '+errT(e));
+    return false;
+  }
   const pv=$('#pv');pv.srcObject=stream;pv.style.display='block';pv.play().catch(()=>{});
   $('#broadcast-idle').style.display='none';$('#go').style.display='none';$('#camera-start').style.display='none';$('#source-start').style.display='none';
-  $('#stop').style.display='';$('#quick-stop').style.display='';$('#quick-audio').disabled=!stream.getAudioTracks().some(t=>!micStream||!micStream.getAudioTracks().some(m=>m.id===t.id));
-  $('#quick-screen').disabled=false;$('#quick-share-label').textContent='Compartilhando';$('#quick-share-note').textContent='Sua tela está visível para a sala';$('#quick-mic').disabled=false;$('#quick-full').disabled=false;
+  $('#stop').style.display='';$('#quick-stop').style.display='';$('#quick-audio').disabled=!sourceAudioTracks().length;
+  $('#quick-screen').disabled=false;$('#quick-share-label').textContent='Compartilhando';$('#quick-share-note').textContent='Sua tela está visível para a sala';$('#quick-full').disabled=false;
   msg('Você está ao vivo: '+label+'.');bcast();return true;
 }
 async function startCamera(){
@@ -1270,7 +1337,8 @@ function stop(){
   const stream=myStream;myStream=null;sharing=false;
   if(stream){if(peer)try{peer.removeStream(stream)}catch(e){}stream.getTracks().forEach(t=>t.stop())}
   stopDesktopAppAudio();
-  if(micStream){micStream.getTracks().forEach(t=>t.stop());micStream=null}micActive=false;$('#quick-mic').setAttribute('aria-label','Ativar microfone');$('#quick-mic').setAttribute('aria-pressed','false');$('#quick-mic').classList.remove('mic-active');$('#quick-mic').classList.add('mic-muted');
+  releaseMicrophone();
+  closeBroadcastAudio();
   const pv=$('#pv');pv.srcObject=null;pv.style.display='none';
   if(sourceVideo){sourceVideo.pause();sourceVideo.src='';sourceVideo=null}
   if(sourceObjectUrl){URL.revokeObjectURL(sourceObjectUrl);sourceObjectUrl=null}
@@ -1367,7 +1435,7 @@ function sendChat(){
 function renderAll(){
   if(!space)return;
   const all=[];
-  if(peer&&peer.peerId)all.push({id:peer.peerId,name:nome(),sharing,watching,audio:!!(myStream&&myStream.getAudioTracks().some(t=>t.enabled)),avatar:profileAvatar,bio:profileBio,me:true});
+  if(peer&&peer.peerId)all.push({id:peer.peerId,name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio,me:true});
   Object.keys(members).forEach(id=>all.push({id,...members[id]}));
   const byId=id=>all.find(x=>x.id===id);
   const watchersOf=id=>all.filter(x=>x.watching===id);
@@ -1378,7 +1446,7 @@ function renderAll(){
   const audioHost=watching?byId(watching):all.find(m=>m.me&&m.sharing);
   $('#broadcast-overlay').hidden=!(sharing||watching);$('#broadcast-owner-label').textContent=sharing?'Você está compartilhando a tela':((audioHost&&audioHost.name?audioHost.name+' está transmitindo':'Transmissão ao vivo'));const q=$('#quality').value;$('#stream-quality-label').textContent=(q==='native'?'Nativa':q==='1280'?'720p':'1080p')+' · HD';
   $('#room-audio-title').textContent=audioHost?(audioHost.audio?'Som e imagem, juntos':'Transmissão sem áudio'):'Conversa ao vivo';
-  $('#room-audio-detail').textContent=audioHost?(audioHost.audio?'O áudio da tela está sendo compartilhado com a sala.':'A imagem está ao vivo; esta fonte não está enviando áudio.'):'Entre na conversa ou compartilhe uma tela com áudio.';
+  $('#room-audio-detail').textContent=audioHost?(audioHost.audio?'O áudio da transmissão está sendo compartilhado com a sala.':'A imagem está ao vivo; esta fonte não está enviando áudio.'):'Entre na conversa ou compartilhe uma tela com áudio.';
   const box=$('#membros');box.textContent='';
   const strip=$('#room-members-strip');strip.textContent='';
   $('#room-strip-count').textContent=all.length+(all.length===1?' pessoa':' pessoas');
@@ -1635,8 +1703,60 @@ $('#settings-share').onclick=async()=>{
 };
 $('#quick-exit').onclick=back;
 $('#quick-full').onclick=()=>setStageFullscreen(!(document.body.matches('.desktop-stage-fullscreen,.player-expanded')||document.fullscreenElement||document.webkitFullscreenElement||document.webkitIsFullScreen));
-$('#quick-audio').onclick=()=>{const tracks=myStream?myStream.getAudioTracks().filter(t=>!micStream||!micStream.getAudioTracks().some(m=>m.id===t.id)):[];if(!tracks.length){msg('Esta fonte não tem faixa de áudio.');return}const enable=tracks.some(t=>!t.enabled);tracks.forEach(t=>t.enabled=enable);$('#quick-audio-label').textContent=enable?'Áudio da transmissão':'Áudio silenciado';bcast()};
-async function toggleMicrophone(){if(myStream&&!micStream){msg('Ative o microfone antes de iniciar a transmissão para enviar sua voz.');return}if(!micStream){try{micStream=await navigator.mediaDevices.getUserMedia({audio:{...($('#ws-mic').value?{deviceId:{exact:$('#ws-mic').value}}:{}),echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});micActive=true}catch(e){msg('Não foi possível acessar o microfone: '+errT(e));return}}else{micActive=!micActive}micStream.getAudioTracks().forEach(t=>t.enabled=micActive);$('#quick-mic').setAttribute('aria-label',micActive?'Silenciar microfone':'Ativar microfone');$('#quick-mic').setAttribute('aria-pressed',String(micActive));$('#quick-mic').classList.toggle('mic-active',micActive);$('#quick-mic').classList.toggle('mic-muted',!micActive);bcast()}
+$('#quick-audio').onclick=()=>{
+  const tracks=sourceAudioTracks();
+  if(!tracks.length){msg('Esta fonte não tem faixa de áudio.');return}
+  const enable=tracks.some(track=>!track.enabled);
+  tracks.forEach(track=>track.enabled=enable);
+  $('#quick-audio-label').textContent=enable?'Áudio da transmissão':'Áudio silenciado';
+  bcast();
+};
+async function toggleMicrophone(){
+  const button=$('#quick-mic');
+  if(button.disabled||!space)return;
+  if(micStream){
+    micActive=!micActive;
+    micStream.getAudioTracks().forEach(track=>track.enabled=micActive);
+  }else{
+    const request=++micRequest;
+    const room=space;
+    const deviceId=$('#ws-mic').value;
+    button.disabled=true;
+    broadcastAudio?.context.resume().catch(()=>{});
+    let captured;
+    try{
+      captured=await navigator.mediaDevices.getUserMedia({
+        audio:{...(deviceId?{deviceId:{exact:deviceId}}:{}),echoCancellation:true,noiseSuppression:true,autoGainControl:true},
+        video:false
+      });
+      if(request!==micRequest||space!==room){captured.getTracks().forEach(track=>track.stop());return}
+      const [track]=captured.getAudioTracks();
+      if(!track||track.readyState!=='live')throw new Error('Nenhum microfone disponível.');
+      if(broadcastAudio){
+        const input=broadcastAudio.context.createMediaStreamSource(captured);
+        input.connect(broadcastAudio.destination);
+        broadcastAudio.microphone=input;
+      }
+      micStream=captured;micActive=true;
+      track.addEventListener('ended',()=>{
+        if(micStream!==captured)return;
+        releaseMicrophone();
+        msg('O microfone foi desconectado.');
+        bcast();
+      },{once:true});
+    }catch(e){
+      captured?.getTracks().forEach(track=>track.stop());
+      if(request===micRequest&&space===room)msg('Não foi possível acessar o microfone: '+errT(e));
+      return;
+    }finally{
+      if(request===micRequest&&space===room)button.disabled=false;
+    }
+  }
+  broadcastAudio?.context.resume().catch(()=>{});
+  updateMicrophoneButton();
+  msg(micActive?(sharing?'Microfone ativo na transmissão.':'Microfone pronto para a próxima transmissão.'):'Microfone silenciado.');
+  bcast();
+}
 $('#quick-mic').onclick=toggleMicrophone;
 function toggleToolbarMenu(id,button){const menu=$(id);const opening=menu.hidden;$('#quick-more-menu').hidden=true;$('#quick-mic-popover').hidden=true;$('#quick-more').setAttribute('aria-expanded','false');if(id==='#quick-more-menu')button.setAttribute('aria-expanded',String(opening));menu.hidden=!opening}
 $('#quick-more').onclick=()=>toggleToolbarMenu('#quick-more-menu',$('#quick-more'));
