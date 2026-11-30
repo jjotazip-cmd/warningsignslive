@@ -529,6 +529,12 @@ body[data-theme="noite"]{background:linear-gradient(140deg,#17283b,#080d16) fixe
 
 #broadcast-canvas>#stage,#stage:fullscreen,body.desktop-stage-fullscreen #broadcast-canvas>#stage{padding:0!important;overflow:hidden;display:block;box-sizing:border-box;background:#050505}
 #stage #v{position:absolute;inset:0;width:100%;height:100%;max-height:none;object-fit:contain;border:0;border-radius:0}
+#stage .player-start{position:absolute;inset:0;z-index:4;display:grid;align-content:center;justify-items:center;gap:10px;padding:12px;text-align:center;background:#080808e8}
+#stage .player-start[hidden],#stage .player-start button[hidden]{display:none}
+#stage .player-start p{margin:0;color:#ddd;font-size:14px}
+#stage .player-start button{min-height:44px;padding:8px 16px;color:#151515;background:#f1f1f1}
+#stage .player-start.is-audio-prompt{inset:52px 10px auto auto;padding:0;background:none}
+#stage .player-start.is-audio-prompt p{display:none}
 #stage .player-tools{position:absolute;z-index:5;inset:auto 0 0;display:flex;align-items:center;gap:8px;padding:26px 14px 10px;background:linear-gradient(transparent,#000d);color:white;opacity:0;pointer-events:none;transition:opacity .16s}
 #stage:is(:hover,:focus-within,.revealed) .player-tools{opacity:1;pointer-events:auto}
 #stage .player-tools button{display:grid;place-items:center;border:0;background:transparent;color:white;height:44px;min-height:44px;min-width:44px;padding:6px;border-radius:8px}
@@ -660,6 +666,10 @@ body.desktop-stage-fullscreen.watching-stream .room-main>#broadcast-canvas,body.
 .member-live-dot{position:static;margin-left:auto}
 .person-live-action{margin-left:auto;display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:6px}.person-live-action button{min-height:44px;padding:0 10px;font-size:13px}
 #copy-code{font:600 13px/1.2 system-ui;letter-spacing:.06em;white-space:nowrap}
+#copy-status{position:fixed;z-index:120;right:16px;bottom:max(16px,env(safe-area-inset-bottom));padding:9px 14px;border:1px solid #454545;border-radius:10px;background:#202020;color:#eee}
+#copy-status:empty{visibility:hidden}
+#copy-dialog input{width:100%;box-sizing:border-box;min-height:44px;background:#0e0e0f;color:#fff}
+#copy-dialog h2,#copy-dialog p{margin:0}
 </style>
 <style>
 .site-icons{position:absolute;overflow:hidden;pointer-events:none}
@@ -746,7 +756,11 @@ body.desktop-stage-fullscreen.watching-stream .room-main>#broadcast-canvas,body.
         <div class="stream-screen-overlay" id="broadcast-overlay" hidden><span class="stream-owner"><svg class="ui-icon " viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ws-icon-screen"/></svg><span id="broadcast-owner-label">Você está compartilhando a tela</span></span><span class="stream-quality-badge" id="stream-quality-label">Nativa · HD</span></div>
         <video id="pv" autoplay muted playsinline style="display:none"></video>
         <section class="card" id="stage" style="display:none">
-          <video id="v" autoplay playsinline></video>
+          <video id="v" autoplay playsinline muted></video>
+          <div class="player-start" id="player-start" hidden>
+            <p id="player-start-status" role="status"></p>
+            <button class="alt" id="player-start-action" type="button" hidden>Reproduzir transmissão</button>
+          </div>
           <div class="player-info"><h2 id="quem">Assistindo</h2><div id="wq" class="row"></div></div>
           <div class="player-tools" role="group" aria-label="Controles da transmissão">
             <button id="som" aria-label="Silenciar" title="Silenciar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="waves" d="M15 8q5 4 0 8m3-11q8 7 0 14"/><path class="cross" d="m16 9 6 6m0-6-6 6"/></svg></button>
@@ -827,6 +841,15 @@ body.desktop-stage-fullscreen.watching-stream .room-main>#broadcast-canvas,body.
   </div>
   </div>
 </main>
+<output id="copy-status" role="status"></output>
+<dialog id="copy-dialog" class="profile-dialog" aria-labelledby="copy-title">
+  <form method="dialog">
+    <h2 id="copy-title">Copiar convite</h2>
+    <p class="muted">Use Ctrl+C, ⌘C ou o menu de seleção para copiar.</p>
+    <input id="copy-value" aria-labelledby="copy-title" readonly>
+    <div class="profile-dialog-actions"><button class="alt" type="submit">Fechar</button></div>
+  </form>
+</dialog>
 <script src="https://unpkg.com/@metered-ca/realtime@1/dist/index.umd.js"></script>
 <script>
 const $=s=>document.querySelector(s);
@@ -1011,23 +1034,27 @@ const state=()=>({t:'hello',name:nome(),sharing,watching,audio:hasOutgoingAudio(
 function sendState(){if(peer&&peer.state==='joined')peer.send(state()).catch(e=>console.warn('Não foi possível atualizar presença:',e))}
 function bcast(){sendState();renderAll()}
 function attachRemoteStream(id,stream){
-  const v=$('#v');
-  if(v.srcObject===stream)return;
-  v.srcObject=stream;v.playsInline=true;
-  startPlayerAudio(v);
-  msg('Transmissão conectada.');
+  if(watching!==id||player.srcObject===stream)return;
+  player.muted=true;
+  player.srcObject=stream;
+  startPlayerAudio();
 }
 function watch(id){
   if(!members[id]||!members[id].sharing)return;
-  leaveWatch();watching=id;$('#stage').style.display='grid';
+  leaveWatch();watching=id;
+  playerStage.style.display='grid';
+  showPlayerStart('Aguardando a imagem da transmissão…');
+  playerWaitTimer=setTimeout(()=>{
+    if(watching===id&&!hasPlayerSource())showPlayerStart('A imagem ainda não chegou. Confira se a pessoa continua transmitindo.');
+  },12000);
   if(remoteStreams[id])attachRemoteStream(id,remoteStreams[id]);
-  else msg('Aguardando a imagem da transmissão…');
-  bcast();$('#stage').scrollIntoView({behavior:'smooth'});
+  bcast();playerStage.scrollIntoView({block:'nearest'});
 }
 function leaveWatch(){
   if(watching && (document.fullscreenElement||document.webkitFullscreenElement||document.body.matches('.desktop-stage-fullscreen,.player-expanded')))setStageFullscreen(false);
   const was=watching;watching=null;$('#quick-full').disabled=!sharing;document.body.classList.remove('watching-stream');
-  const v=$('#v');v.srcObject=null;v.muted=true;$('#stage').style.display='none';
+  const v=$('#v');v.srcObject=null;v.muted=true;playerStage.style.display='none';
+  resetPlayerStart();
   if(was&&peer&&peer.state==='joined')sendState();
 }
 function handleData(id,d){
@@ -1049,8 +1076,9 @@ function wireRemote(remote){
     renderAll();
   });
   remote.on('stream-removed',({stream})=>{
-    if(remoteStreams[id]===stream)delete remoteStreams[id];
-    if(watching===id){$('#v').srcObject=null;msg('A transmissão foi encerrada.');leaveWatch()}
+    if(remoteStreams[id]!==stream)return;
+    delete remoteStreams[id];
+    if(watching===id){msg('A transmissão foi encerrada.');leaveWatch()}
     renderAll();
   });
   if(peer&&peer.state==='joined')peer.sendTo(id,state()).catch(()=>{});
@@ -1073,10 +1101,7 @@ function enter(kind,code,label,channel='geral'){
   const channelSuffix=kind==='grupo'&&groupChannel!=='geral'?'/'+groupChannel:'';
   const displayCode=(kind==='sala'?'WS-':'GP-')+code.toUpperCase()+channelSuffix;
   const codeButton=$('#copy-code');codeButton.textContent=displayCode;codeButton.setAttribute('aria-label','Copiar código '+displayCode);
-  codeButton.onclick=async()=>{
-    try{await navigator.clipboard.writeText(displayCode);if(space?.code===code)codeButton.textContent='Código copiado';setTimeout(()=>{if(space?.code===code)codeButton.textContent=displayCode},1300)}
-    catch{window.prompt('Copie o código',displayCode)}
-  };
+  codeButton.onclick=()=>copyRoomValue(displayCode,'código');
   const base=location.href.split('#')[0].split('?')[0];
   $('#convite').dataset.link=base+'?'+(kind==='sala'?'s='+code+'&n='+encodeURIComponent(label.replace(/^Sala · /,'')):'g='+code+'&n='+encodeURIComponent(label.replace(/^Grupo · /,'')));
   if(kind==='grupo'&&groupChannel!=='geral')$('#convite').dataset.link+='&canal='+groupChannel;
@@ -1776,10 +1801,79 @@ if(audioListProvider){
   }));
   refreshDesktopAudioApps();
 }
-$('#convite').onclick=async()=>{const l=$('#convite').dataset.link;try{await navigator.clipboard.writeText(l);$('#invite-label').textContent='Copiado!'}catch(e){window.prompt('Copie o convite:',l)}setTimeout(()=>$('#invite-label').textContent='Copiar convite',1800)};
+let copyStatusTimer;
+function copyBySelection(value){
+  if(typeof document.execCommand!=='function')return false;
+  const previous=document.activeElement;
+  const field=document.createElement('textarea');
+  field.value=value;
+  field.readOnly=true;
+  field.style.cssText='position:fixed;top:0;left:-9999px';
+  document.body.append(field);
+  field.focus({preventScroll:true});
+  field.select();
+  try{return document.execCommand('copy')}
+  catch{return false}
+  finally{field.remove();previous?.focus({preventScroll:true})}
+}
+async function copyRoomValue(value,kind){
+  if(!value)return;
+  const room=space;
+  let copied=false;
+  try{
+    if(navigator.clipboard?.writeText){
+      await navigator.clipboard.writeText(value);
+      copied=true;
+    }
+  }catch{}
+  if(space!==room)return;
+  if(!copied)copied=copyBySelection(value);
+  if(copied){
+    const status=$('#copy-status');
+    status.textContent=kind==='código'?'Código copiado.':'Link copiado.';
+    clearTimeout(copyStatusTimer);
+    copyStatusTimer=setTimeout(()=>{status.textContent=''},1800);
+    return;
+  }
+  const dialog=$('#copy-dialog'),field=$('#copy-value');
+  $('#copy-title').textContent=kind==='código'?'Copiar código':'Copiar link do convite';
+  field.value=value;
+  if(!dialog.open)dialog.showModal();
+  field.focus();
+  field.select();
+}
+$('#convite').onclick=()=>copyRoomValue($('#convite').dataset.link,'link');
 $('#v').volume=.8;
 let preferredLevel=0.8, userMuted=false, blockedAudio=false, revealTimer;
 const player=$('#v'), playerStage=$('#stage');
+const playerStart=$('#player-start'),playerStartStatus=$('#player-start-status'),playerStartAction=$('#player-start-action');
+let playbackAttempt=0, playerWaitTimer, autoplayTimer;
+function hasPlayerSource(){return !!(player.srcObject||player.hasAttribute('src'))}
+function showPlayerStart(text,action='',audioPrompt=false){
+  playerStartStatus.textContent=text;
+  playerStartAction.textContent=action;
+  playerStartAction.hidden=!action;
+  playerStart.classList.toggle('is-audio-prompt',audioPrompt);
+  playerStart.hidden=!text&&!action;
+}
+function resetPlayerStart(){
+  playbackAttempt++;
+  clearTimeout(playerWaitTimer);
+  clearTimeout(autoplayTimer);
+  blockedAudio=false;
+  showPlayerStart('');
+}
+function playerHasFrame(){return !player.paused&&player.readyState>=2&&player.videoWidth>0}
+function playerDidStart(){
+  if(!watching||!hasPlayerSource()||!playerHasFrame())return;
+  clearTimeout(playerWaitTimer);
+  clearTimeout(autoplayTimer);
+  if(blockedAudio&&(player.srcObject?.getAudioTracks().length||!player.srcObject)){
+    showPlayerStart('','Ouvir transmissão',true);
+  }else showPlayerStart('');
+}
+player.addEventListener('playing',playerDidStart);
+player.addEventListener('loadeddata',playerDidStart);
 function revealPlayer(){
   playerStage.classList.add('revealed');clearTimeout(revealTimer);
   revealTimer=setTimeout(()=>playerStage.classList.remove('revealed'),2600);
@@ -1798,23 +1892,51 @@ function displayVolume(){
   $('#volume').value=muted?0:Math.round(player.volume*100);
   $('#volume').setAttribute('aria-valuetext',$('#volume').value+'%');
 }
-async function startPlayerAudio(v){
-  const stream=v.srcObject,source=v.getAttribute('src');
-  blockedAudio=false;v.volume=preferredLevel;v.muted=userMuted;displayVolume();
-  try{await v.play()}catch(error){
-    if(error.name!=='NotAllowedError'||stream!==v.srcObject||source!==v.getAttribute('src'))return;
-    blockedAudio=true;v.muted=true;displayVolume();revealPlayer();await v.play().catch(()=>{});
+function startPlayerAudio(listen=!userMuted){
+  resetPlayerStart();
+  const attempt=playbackAttempt;
+  const source=player.srcObject||player.getAttribute('src');
+  if(!source)return;
+  const current=()=>attempt===playbackAttempt&&!!watching&&source===(player.srcObject||player.getAttribute('src'));
+  let mutedFallback=false;
+  function retryMessage(){
+    if(!current()||playerHasFrame())return;
+    showPlayerStart('A imagem ainda não começou.','Reproduzir transmissão');
   }
+  function fallback(){
+    if(!current()||mutedFallback)return;
+    mutedFallback=true;
+    clearTimeout(autoplayTimer);
+    blockedAudio=true;
+    player.muted=true;
+    displayVolume();
+    player.play().then(playerDidStart).catch(retryMessage);
+  }
+  player.muted=!listen;
+  displayVolume();
+  if(!playerHasFrame())showPlayerStart('Carregando a transmissão…');
+  playerWaitTimer=setTimeout(retryMessage,8000);
+  if(listen)autoplayTimer=setTimeout(()=>{
+    if(!playerHasFrame())fallback();
+  },1800);
+  player.play().then(playerDidStart).catch(error=>{
+    if(!current()||mutedFallback)return;
+    if(listen&&error.name==='NotAllowedError')fallback();
+    else retryMessage();
+  });
 }
 function setListening(muted){
-  blockedAudio=false;userMuted=muted;player.volume=preferredLevel;player.muted=muted;
-  displayVolume();player.play().catch(()=>{});
+  userMuted=muted;
+  startPlayerAudio(!muted);
 }
+playerStartAction.onclick=()=>{
+  if(hasPlayerSource())startPlayerAudio();
+};
 $('#som').onclick=()=>setListening(!player.muted);
 $('#volume').oninput=e=>{
   const level=Number(e.target.value)/100;if(level>0)preferredLevel=level;setListening(level===0);
 };
-player.onclick=()=>{revealPlayer();if(blockedAudio)setListening(false)};
+player.onclick=()=>{revealPlayer();if(blockedAudio)setListening(false);else if(player.paused&&hasPlayerSource())startPlayerAudio()};
 playerStage.addEventListener('pointerdown',revealPlayer);
 playerStage.addEventListener('pointermove',event=>{if(event.pointerType==='mouse')revealPlayer()});
 $('#volume').addEventListener('input',revealPlayer);
