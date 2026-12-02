@@ -1071,11 +1071,13 @@ function handleData(id,d){
     renderAll();
   }else if(d.t==='chat'&&typeof d.text==='string')addChatMessage(d.name,d.text,false,d.ts);
 }
+const streamConnections=new WeakMap();
 function wireRemote(remote){
   const owner=peer,id=remote.id;
   if(!members[id])members[id]={name:'Amigo',sharing:false,watching:null,audio:false,avatar:'',bio:''};
   remote.on('stream-added',({stream,metadata})=>{
     if(peer!==owner||(metadata?.role&&metadata.role!=='screen'))return;
+    streamConnections.set(stream,remote);
     remoteStreams[id]=stream;
     if(watching===id)attachRemoteStream(id,stream);
     renderAll();
@@ -1963,10 +1965,26 @@ function monitorVideoFrame(){
 function playbackIsVisible(){
   return !document.hidden||document.pictureInPictureElement===player||player.webkitDisplayingFullscreen;
 }
+let disconnectedSince=null;
+function viewerTransportFailed(connection,now){
+  const states=[connection?.iceConnectionState,connection?.connectionState];
+  if(states.includes('failed')||states.includes('closed'))return true;
+  if(!states.includes('disconnected')){
+    disconnectedSince=null;
+    return false;
+  }
+  disconnectedSince??=now;
+  return now-disconnectedSince>=12000;
+}
 function checkPlayerProgress(){
   if(!watching||!hasPlayerSource())return;
   const now=performance.now();
-  if(!playbackIsVisible()){lastFrameAt=now;return}
+  if(!playbackIsVisible()){lastFrameAt=now;disconnectedSince=null;return}
+  const connection=streamConnections.get(player.srcObject)?.pc;
+  if(viewerTransportFailed(connection,now)&&canReconnectViewer()&&now-lastViewerReconnectAt>=45000){
+    void reconnectViewer();
+    return;
+  }
   if(playerFrameRequest===undefined){
     const progress=player.getVideoPlaybackQuality?.().totalVideoFrames??player.currentTime;
     if(playerHasFrame()&&progress!==lastVideoProgress){
@@ -1996,6 +2014,7 @@ function startPlayerMonitor(){
   playerMonitor=setInterval(checkPlayerProgress,1000);
 }
 function stopPlayerMonitor(){
+  disconnectedSince=null;
   clearInterval(playerMonitor);
   if(playerFrameRequest!==undefined)player.cancelVideoFrameCallback(playerFrameRequest);
   playerMonitor=playerFrameRequest=undefined;
