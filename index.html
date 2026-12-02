@@ -518,10 +518,10 @@ body[data-theme="noite"]{background:linear-gradient(140deg,#17283b,#080d16) fixe
 .room-toolbar .toolbar-control small{display:none}
 .room-toolbar .toolbar-button-group button,.room-toolbar .toolbar-icon-button{height:44px;min-height:44px;font-size:14px}
 .room-toolbar .toolbar-icon-button{width:44px;border-radius:12px}
-.room-toolbar #quick-exit{display:grid;place-items:center;flex:none;background:#c4313e;border-color:#c4313e;color:#fff}
+.room-toolbar #quick-exit{display:grid;place-items:center;flex:none;padding:0;background:#c4313e;border-color:#c4313e;color:#fff}
 .room-toolbar #quick-exit:hover{background:#a8222d;border-color:#a8222d}
 .room-toolbar #quick-exit:focus-visible{outline:2px solid #fff;outline-offset:2px}
-.room-toolbar #quick-exit svg{width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.room-toolbar #quick-exit svg{display:block;width:23px;height:23px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .room-toolbar .toolbar-mic-control button:first-child{width:44px;border-radius:12px 0 0 12px}
 .room-toolbar .toolbar-button-group .toolbar-arrow{width:28px;border-radius:0 12px 12px 0}
 .room-toolbar #quick-screen{min-width:0;padding:0 16px;border-radius:12px;gap:8px}
@@ -787,7 +787,7 @@ body.desktop-stage-fullscreen.watching-stream .room-main>#broadcast-canvas,body.
         </div>
         <button class="toolbar-icon-button" id="quick-more" type="button" aria-label="Mais opções da sala" aria-expanded="false"><svg viewBox="0 0 24 24" class="control-svg more-svg"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button>
         <button class="toolbar-icon-button" id="quick-exit" type="button" aria-label="Encerrar chamada" title="Encerrar chamada">
-          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 15v-2a2 2 0 0 1 .7-1.5 13 13 0 0 1 16.6 0 2 2 0 0 1 .7 1.5v2a1 1 0 0 1-1.3.95l-3.2-1a1 1 0 0 1-.7-.95v-1.6a9 9 0 0 0-7.6 0V14a1 1 0 0 1-.7.95l-3.2 1A1 1 0 0 1 3 15Z"/></svg>
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 14.5v-1.3c0-.7.3-1.3.8-1.8a12 12 0 0 1 16.4 0c.5.5.8 1.1.8 1.8v1.3a1 1 0 0 1-1.3.95l-3-1a1 1 0 0 1-.7-.95V12a9 9 0 0 0-8 0v1.5a1 1 0 0 1-.7.95l-3 1A1 1 0 0 1 3 14.5Z"/></svg>
         </button>
         <div class="toolbar-popover toolbar-more-menu" id="quick-more-menu" hidden>
           <button id="quick-audio" type="button" disabled><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ws-icon-sound"/></svg><span id="quick-audio-label">Áudio da transmissão</span></button>
@@ -1050,16 +1050,13 @@ function watch(id){
   if(!members[id]||!members[id].sharing)return;
   leaveWatch();watching=id;
   playerStage.style.display='grid';
-  showPlayerStart('Aguardando a imagem da transmissão…');
-  playerWaitTimer=setTimeout(()=>{
-    if(watching===id&&!hasPlayerSource())showPlayerStart('A imagem ainda não chegou. Confira se a pessoa continua transmitindo.');
-  },12000);
+  waitForWatchStream('Aguardando a imagem da transmissão…',12000);
   if(remoteStreams[id])attachRemoteStream(id,remoteStreams[id]);
   bcast();playerStage.scrollIntoView({block:'nearest'});
 }
 function leaveWatch(){
   if(watching && (document.fullscreenElement||document.webkitFullscreenElement||document.body.matches('.desktop-stage-fullscreen,.player-expanded')))setStageFullscreen(false);
-  const was=watching;watching=null;$('#quick-full').disabled=!sharing;document.body.classList.remove('watching-stream');
+  const was=watching;watching=null;lastViewerReconnectAt=-Infinity;$('#quick-full').disabled=!sharing;document.body.classList.remove('watching-stream');
   const v=$('#v');v.srcObject=null;v.muted=true;playerStage.style.display='none';
   resetPlayerStart();
   stopPlayerMonitor();
@@ -1075,18 +1072,27 @@ function handleData(id,d){
   }else if(d.t==='chat'&&typeof d.text==='string')addChatMessage(d.name,d.text,false,d.ts);
 }
 function wireRemote(remote){
-  const id=remote.id;
+  const owner=peer,id=remote.id;
   if(!members[id])members[id]={name:'Amigo',sharing:false,watching:null,audio:false,avatar:'',bio:''};
   remote.on('stream-added',({stream,metadata})=>{
-    if(metadata&&metadata.role&&metadata.role!=='screen')return;
+    if(peer!==owner||(metadata?.role&&metadata.role!=='screen'))return;
     remoteStreams[id]=stream;
     if(watching===id)attachRemoteStream(id,stream);
     renderAll();
   });
   remote.on('stream-removed',({stream})=>{
-    if(remoteStreams[id]!==stream)return;
+    if(peer!==owner||remoteStreams[id]!==stream)return;
     delete remoteStreams[id];
-    if(watching===id){msg('A transmissão foi encerrada.');leaveWatch()}
+    if(watching===id){
+      if(members[id]?.sharing||remote.state==='reconnecting'||owner.state==='reconnecting'){
+        player.srcObject=null;
+        stopPlayerMonitor();
+        waitForWatchStream('Aguardando a transmissão voltar…',12000,true);
+      }else{
+        msg('A transmissão foi encerrada.');
+        leaveWatch();
+      }
+    }
     renderAll();
   });
   if(peer&&peer.state==='joined')peer.sendTo(id,state()).catch(()=>{});
@@ -1125,8 +1131,11 @@ async function join(){
   if(!METERED_PUBLISHABLE_KEY||METERED_PUBLISHABLE_KEY==='COLE_AQUI_SUA_CHAVE_PK_LIVE'){
     msg('Falta inserir a publishable key da Metered no arquivo do site.');return;
   }
+  const selectedHost=viewerReconnectPending&&watching?members[watching]:null;
+  const retainedStream=sharing?myStream:null;
+  let publishedHere=false;
   const p=new MeteredPeer({apiKey:METERED_PUBLISHABLE_KEY});
-  peer=p;peerReady=false;members={};remoteStreams={};
+  peer=p;peerReady=false;members=selectedHost?{[watching]:selectedHost}:{};remoteStreams={};
   p.on('peer-joined',({peer:remote})=>{
     if(peer!==p||space!==sp)return;
     wireRemote(remote);
@@ -1145,6 +1154,9 @@ async function join(){
     if(to==='joining'){peerReady=false;msg('Estabelecendo conexão com a sala…')}
     else if(to==='reconnecting'){peerReady=false;msg('Conexão instável. Reconectando à sala…')}
     else if(to==='joined'){clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;peerReady=true;$('#retry-connect').style.display='none';msg('Conectado à sala.');bcast()}
+    else if(to==='closed'&&sharing&&myStream&&(publishedHere||!retainedStream)){
+      void restartConnection();
+    }
     else if(to==='closed'){peerReady=false;clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;msg('A conexão foi encerrada. Toque em “Tentar reconectar”.');$('#retry-connect').style.display='inline-flex'}
   });
   p.on('error',event=>{
@@ -1163,16 +1175,30 @@ async function join(){
     await p.join('warnsig-'+sp.kind+'-'+sp.code+(sp.kind==='grupo'&&sp.channel!=='geral'?'-'+sp.channel:''));
     if(peer!==p||space!==sp||gen!==joinGeneration)return;
     clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;
+    if(retainedStream&&sharing&&myStream===retainedStream){
+      if(!retainedStream.getVideoTracks().some(track=>track.readyState==='live')){
+        stop();
+        msg('A captura terminou. Compartilhe a tela novamente.');
+        return;
+      }
+      await p.addStream(retainedStream,{role:'screen',label:'Transmissão'});
+      if(peer!==p||space!==sp||gen!==joinGeneration)return;
+      publishedHere=true;
+    }
     peerReady=true;$('#retry-connect').style.display='none';msg('Conectado à sala.');bcast();
   }catch(e){
     if(peer===p&&space===sp){clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;peerReady=false;msg('Falha ao conectar: '+errT(e)+'. Confira chave ativa, permissão Send e canal warnsig-*.');$('#retry-connect').style.display='inline-flex'}
   }
 }
 async function restartConnection(){
-  clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;joinGeneration++;
+  const room=space,generation=++joinGeneration;
+  clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;
   const old=peer;peer=null;peerReady=false;$('#retry-connect').style.display='none';
   if(old)await old.close().catch(()=>{});
-  if(space){msg('Tentando conectar novamente…');join()}
+  if(room&&space===room&&generation===joinGeneration){
+    msg('Tentando conectar novamente…');
+    await join();
+  }
 }
 function teardown(){
   clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;joinGeneration++;
@@ -1886,6 +1912,41 @@ player.addEventListener('loadeddata',playerDidStart);
 let playerMonitor, playerFrameRequest, lastFrameAt=0, lastVideoProgress=-1;
 let monitorSawFrame=false, recoveryAttempted=false;
 const stallDelay=6000;
+let lastViewerReconnectAt=-Infinity;
+let viewerReconnectPending=false;
+
+function waitForWatchStream(message,delay,recover=false){
+  resetPlayerStart();
+  const id=watching;
+  showPlayerStart(message);
+  playerWaitTimer=setTimeout(()=>{
+    if(watching===id&&!hasPlayerSource()){
+      if(recover&&canReconnectViewer()&&performance.now()-lastViewerReconnectAt>=45000)void reconnectViewer();
+      else showPlayerStart('A imagem ainda não chegou.','Reconectar à transmissão');
+    }
+  },delay);
+}
+function canReconnectViewer(){
+  return !!(space&&peer&&watching&&!sharing&&!viewerReconnectPending);
+}
+async function reconnectViewer(){
+  if(!canReconnectViewer())return;
+  viewerReconnectPending=true;
+  lastViewerReconnectAt=performance.now();
+  const room=space,id=watching;
+  player.srcObject=null;
+  stopPlayerMonitor();
+  waitForWatchStream('Reconectando à transmissão…',20000);
+  try{
+    await restartConnection();
+  }finally{
+    viewerReconnectPending=false;
+    if(space===room&&watching===id&&!peerReady&&!hasPlayerSource()){
+      showPlayerStart('A conexão com a transmissão caiu.','Reconectar à transmissão');
+    }
+  }
+}
+
 
 function recordPlayerFrame(){
   lastFrameAt=performance.now();
@@ -1914,14 +1975,17 @@ function checkPlayerProgress(){
     }
   }
   if(!monitorSawFrame||now-lastFrameAt<stallDelay)return;
+  // Uma tela parada pode ficar sem quadros novos enquanto o áudio continua.
+  const videoTrack=player.srcObject?.getVideoTracks?.()[0];
+  if(!player.paused&&player.readyState>=3&&!videoTrack?.muted&&videoTrack?.readyState!=='ended')return;
   if(!recoveryAttempted){
     recoveryAttempted=true;
-    player.pause();
     if(blockedAudio)player.play().catch(()=>{});
     else startPlayerAudio();
     showPlayerStart('Tentando retomar a imagem…');
   }else if(now-lastFrameAt>=2*stallDelay){
-    showPlayerStart('A imagem parou de atualizar.','Retomar transmissão');
+    if(canReconnectViewer()&&now-lastViewerReconnectAt>=45000)void reconnectViewer();
+    else showPlayerStart('A imagem parou de atualizar.','Retomar transmissão');
   }
 }
 function startPlayerMonitor(){
@@ -2002,6 +2066,10 @@ function setListening(muted){
   startPlayerAudio(!muted);
 }
 playerStartAction.onclick=()=>{
+  if((recoveryAttempted||!hasPlayerSource())&&canReconnectViewer()){
+    void reconnectViewer();
+    return;
+  }
   if(!hasPlayerSource())return;
   if(recoveryAttempted&&player.srcObject){
     const stream=player.srcObject;
