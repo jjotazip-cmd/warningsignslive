@@ -1006,7 +1006,11 @@ const errT=e=>String(e&&(e.message||e.type||e.name)||e);
 try{$('#nome').value=localStorage.getItem('nome')||''}catch(e){}
 const nome=()=>{const n=$('#nome').value.trim()||'Amigo';try{localStorage.setItem('nome',n)}catch(e){}return n};
 const store={get(){try{return JSON.parse(localStorage.getItem('ws_groups')||'[]')}catch(e){return[]}},set(v){try{localStorage.setItem('ws_groups',JSON.stringify(v))}catch(e){}}};
-if(!canShare){$('#go').style.display='none';$('#quick-screen').style.display='none'}
+if(!canShare){
+  $('#go').style.display='none';
+  $('#quick-screen').style.display='none';
+  $('#broadcast-empty-note').textContent='Este navegador permite assistir à sala. Para transmitir a tela, abra a sala em um computador.';
+}
 if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)$('#quick-mic').disabled=true;
 
 /* ---------- música ---------- */
@@ -1036,7 +1040,7 @@ let myStream=null,sharing=false,joinGeneration=0,joinTimeoutTimer=null,chatMessa
 let broadcastAudio=null,micRequest=0;
 
 /* ---------- sala com sinalização Realtime da Metered ---------- */
-const state=()=>({t:'hello',name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
+const state=()=>({t:'hello',repairLink:true,name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
 function sendState(){if(peer&&peer.state==='joined')peer.send(state()).catch(e=>console.warn('Não foi possível atualizar presença:',e))}
 function bcast(){sendState();renderAll()}
 function attachRemoteStream(id,stream){
@@ -1050,13 +1054,14 @@ function watch(id){
   if(!members[id]||!members[id].sharing)return;
   leaveWatch();watching=id;
   playerStage.style.display='grid';
-  waitForWatchStream('Aguardando a imagem da transmissão…',12000);
+  waitForWatchStream('Aguardando a imagem da transmissão…',12000,true);
   if(remoteStreams[id])attachRemoteStream(id,remoteStreams[id]);
   bcast();playerStage.scrollIntoView({block:'nearest'});
 }
 function leaveWatch(){
   if(watching && (document.fullscreenElement||document.webkitFullscreenElement||document.body.matches('.desktop-stage-fullscreen,.player-expanded')))setStageFullscreen(false);
-  const was=watching;watching=null;lastViewerReconnectAt=-Infinity;$('#quick-full').disabled=!sharing;document.body.classList.remove('watching-stream');
+  cancelLinkRepair();
+  const was=watching;watching=null;lastViewerReconnectAt=-Infinity;viewerRetryDelay=0;firstRecoveredFrameAt=null;$('#quick-full').disabled=!sharing;document.body.classList.remove('watching-stream');
   const v=$('#v');v.srcObject=null;v.muted=true;playerStage.style.display='none';
   resetPlayerStart();
   stopPlayerMonitor();
@@ -1064,16 +1069,34 @@ function leaveWatch(){
 }
 function handleData(id,d){
   if(!d||!space)return;
+  if(d.t==='repair-link'){
+    repairOutgoingLink(id);
+    return;
+  }
   if(d.t==='hello'){
-    members[id]={name:String(d.name||'Amigo').slice(0,24),sharing:!!d.sharing,watching:d.watching||null,audio:!!d.audio,avatar:typeof d.avatar==='string'&&d.avatar.startsWith('data:image/')&&d.avatar.length<40000?d.avatar:'',bio:String(d.bio||'').slice(0,100)};
+    members[id]={repairLink:d.repairLink===true,name:String(d.name||'Amigo').slice(0,24),sharing:!!d.sharing,watching:d.watching||null,audio:!!d.audio,avatar:typeof d.avatar==='string'&&d.avatar.startsWith('data:image/')&&d.avatar.length<40000?d.avatar:'',bio:String(d.bio||'').slice(0,100)};
     if(watching===id&&!members[id].sharing)leaveWatch();
     if(watching===id&&members[id].sharing&&remoteStreams[id])attachRemoteStream(id,remoteStreams[id]);
     renderAll();
   }else if(d.t==='chat'&&typeof d.text==='string')addChatMessage(d.name,d.text,false,d.ts);
 }
 const streamConnections=new WeakMap();
+const roomRemotes=new WeakMap();
+const lastLinkRestart=new WeakMap();
+function repairOutgoingLink(id){
+  if(!sharing||!myStream||peer?.state!=='joined')return;
+  const pc=roomRemotes.get(peer)?.get(id)?.pc;
+  if(!pc||pc.signalingState!=='stable'||typeof pc.restartIce!=='function')return;
+  const now=performance.now();
+  if(now-(lastLinkRestart.get(pc)??-Infinity)<8000)return;
+  lastLinkRestart.set(pc,now);
+  // The SDK handles negotiationneeded and sends the new offer to this peer.
+  try{pc.restartIce()}catch{/* The viewer retains its fallback timer. */}
+}
 function wireRemote(remote){
   const owner=peer,id=remote.id;
+  if(!roomRemotes.has(owner))roomRemotes.set(owner,new Map());
+  roomRemotes.get(owner).set(id,remote);
   if(!members[id])members[id]={name:'Amigo',sharing:false,watching:null,audio:false,avatar:'',bio:''};
   remote.on('stream-added',({stream,metadata})=>{
     if(peer!==owner||(metadata?.role&&metadata.role!=='screen'))return;
@@ -1089,7 +1112,7 @@ function wireRemote(remote){
       if(members[id]?.sharing||remote.state==='reconnecting'||owner.state==='reconnecting'){
         player.srcObject=null;
         stopPlayerMonitor();
-        waitForWatchStream('Aguardando a transmissão voltar…',12000,true);
+        waitForWatchStream('Aguardando a transmissão voltar…',5000,true);
       }else{
         msg('A transmissão foi encerrada.');
         leaveWatch();
@@ -1144,6 +1167,8 @@ async function join(){
   });
   p.on('peer-left',({peer:remote})=>{
     if(peer!==p)return;
+    if(roomRemotes.get(p)?.get(remote.id)!==remote)return;
+    roomRemotes.get(p).delete(remote.id);
     delete members[remote.id];delete remoteStreams[remote.id];
     if(watching===remote.id)leaveWatch();renderAll();
   });
@@ -1915,26 +1940,56 @@ let playerMonitor, playerFrameRequest, lastFrameAt=0, lastVideoProgress=-1;
 let monitorSawFrame=false, recoveryAttempted=false;
 const stallDelay=6000;
 let lastViewerReconnectAt=-Infinity;
+let viewerRetryDelay=0;
+let firstRecoveredFrameAt=null;
+function viewerRetryRemaining(now){
+  return Math.max(0,lastViewerReconnectAt+viewerRetryDelay-now);
+}
 let viewerReconnectPending=false;
 
 function waitForWatchStream(message,delay,recover=false){
   resetPlayerStart();
   const id=watching;
   showPlayerStart(message);
-  playerWaitTimer=setTimeout(()=>{
-    if(watching===id&&!hasPlayerSource()){
-      if(recover&&canReconnectViewer()&&performance.now()-lastViewerReconnectAt>=45000)void reconnectViewer();
-      else showPlayerStart('A imagem ainda não chegou.','Reconectar à transmissão');
-    }
-  },delay);
+  const room=space;
+  function retryMissingStream(){
+    if(space!==room||watching!==id||hasPlayerSource())return;
+    if(recover&&canReconnectViewer()){
+      const remaining=viewerRetryRemaining(performance.now());
+      if(remaining>0){playerWaitTimer=setTimeout(retryMissingStream,remaining);return}
+      void reconnectViewer();
+    }else showPlayerStart('A imagem ainda não chegou.','Reconectar à transmissão');
+  }
+  playerWaitTimer=setTimeout(retryMissingStream,delay);
 }
 function canReconnectViewer(){
   return !!(space&&peer&&watching&&!sharing&&!viewerReconnectPending);
 }
-async function reconnectViewer(){
+let pendingLinkRepair=null;
+function cancelLinkRepair(){
+  if(!pendingLinkRepair)return;
+  clearTimeout(pendingLinkRepair.timer);
+  pendingLinkRepair=null;
+}
+function reconnectViewer(){
+  if(!canReconnectViewer()||pendingLinkRepair)return;
+  if(peer.state!=='joined'||!members[watching]?.repairLink)return rejoinViewer();
+  const attempt={owner:peer,id:watching,room:space,timer:null};
+  pendingLinkRepair=attempt;
+  function fallback(){
+    if(pendingLinkRepair!==attempt)return;
+    cancelLinkRepair();
+    if(peer===attempt.owner&&space===attempt.room&&watching===attempt.id)void rejoinViewer();
+  }
+  attempt.timer=setTimeout(fallback,8000);
+  showPlayerStart('Restabelecendo a conexão com quem transmite…');
+  attempt.owner.sendTo(attempt.id,{t:'repair-link'}).catch(fallback);
+}
+async function rejoinViewer(){
   if(!canReconnectViewer())return;
   viewerReconnectPending=true;
   lastViewerReconnectAt=performance.now();
+  viewerRetryDelay=Math.min(30000,Math.max(5000,viewerRetryDelay*2));
   const room=space,id=watching;
   player.srcObject=null;
   stopPlayerMonitor();
@@ -1943,15 +1998,25 @@ async function reconnectViewer(){
     await restartConnection();
   }finally{
     viewerReconnectPending=false;
-    if(space===room&&watching===id&&!peerReady&&!hasPlayerSource()){
-      showPlayerStart('A conexão com a transmissão caiu.','Reconectar à transmissão');
+    if(space===room&&watching===id&&!hasPlayerSource()){
+      waitForWatchStream('Aguardando a transmissão voltar…',5000,true);
     }
   }
 }
 
 
 function recordPlayerFrame(){
-  lastFrameAt=performance.now();
+  if(pendingLinkRepair){
+    cancelLinkRepair();
+    recoveryAttempted=false;
+    playerDidStart();
+  }
+  const now=performance.now();
+  if(viewerRetryDelay){
+    if(firstRecoveredFrameAt===null||now-lastFrameAt>2000)firstRecoveredFrameAt=now;
+    if(now-firstRecoveredFrameAt>=5000){viewerRetryDelay=0;firstRecoveredFrameAt=null;}
+  }
+  lastFrameAt=now;
   monitorSawFrame=true;
   if(recoveryAttempted){
     recoveryAttempted=false;
@@ -1974,14 +2039,41 @@ function viewerTransportFailed(connection,now){
     return false;
   }
   disconnectedSince??=now;
-  return now-disconnectedSince>=12000;
+  return now-disconnectedSince>=4000;
+}
+// RTCP sender reports distinguish a quiet source from packets lost en route.
+let lastMediaProbe=null;
+async function checkInboundMedia(connection,now){
+  if(!connection?.getStats)return;
+  if(lastMediaProbe?.connection===connection&&now-lastMediaProbe.at<5000)return;
+  const previous=lastMediaProbe;
+  const probe={connection,at:now,reports:new Map()};
+  lastMediaProbe=probe;
+  try{
+    const stats=await connection.getStats();
+    if(lastMediaProbe!==probe||streamConnections.get(player.srcObject)?.pc!==connection)return;
+    for(const row of stats.values()){
+      if(row.type!=='inbound-rtp')continue;
+      const sender=stats.get(row.remoteId);
+      if(!Number.isFinite(sender?.packetsSent)||!Number.isFinite(row.packetsReceived))continue;
+      const old=previous?.connection===connection?previous.reports.get(row.id):null;
+      const stalled=old&&row.packetsReceived===old.received&&sender.packetsSent>=old.sent;
+      const since=stalled?old.since:now;
+      const initialSent=stalled?old.initialSent:sender.packetsSent;
+      probe.reports.set(row.id,{received:row.packetsReceived,sent:sender.packetsSent,since,initialSent});
+      if(now-since>=15000&&sender.packetsSent>initialSent&&canReconnectViewer()&&viewerRetryRemaining(now)===0){
+        void reconnectViewer();
+        return;
+      }
+    }
+  }catch{/* Stats may disappear while the SDK replaces the connection. */}
 }
 function checkPlayerProgress(){
   if(!watching||!hasPlayerSource())return;
   const now=performance.now();
   if(!playbackIsVisible()){lastFrameAt=now;disconnectedSince=null;return}
   const connection=streamConnections.get(player.srcObject)?.pc;
-  if(viewerTransportFailed(connection,now)&&canReconnectViewer()&&now-lastViewerReconnectAt>=45000){
+  if(viewerTransportFailed(connection,now)&&canReconnectViewer()&&viewerRetryRemaining(now)===0){
     void reconnectViewer();
     return;
   }
@@ -1992,7 +2084,8 @@ function checkPlayerProgress(){
       recordPlayerFrame();
     }
   }
-  if(!monitorSawFrame||now-lastFrameAt<stallDelay)return;
+  if(now-lastFrameAt<stallDelay)return;
+  void checkInboundMedia(connection,now);
   // Uma tela parada pode ficar sem quadros novos enquanto o áudio continua.
   const videoTrack=player.srcObject?.getVideoTracks?.()[0];
   if(!player.paused&&player.readyState>=3&&!videoTrack?.muted&&videoTrack?.readyState!=='ended')return;
@@ -2002,7 +2095,7 @@ function checkPlayerProgress(){
     else startPlayerAudio();
     showPlayerStart('Tentando retomar a imagem…');
   }else if(now-lastFrameAt>=2*stallDelay){
-    if(canReconnectViewer()&&now-lastViewerReconnectAt>=45000)void reconnectViewer();
+    if(canReconnectViewer()&&viewerRetryRemaining(now)===0)void reconnectViewer();
     else showPlayerStart('A imagem parou de atualizar.','Retomar transmissão');
   }
 }
@@ -2011,9 +2104,12 @@ function startPlayerMonitor(){
   if(player.requestVideoFrameCallback&&player.cancelVideoFrameCallback){
     playerFrameRequest=player.requestVideoFrameCallback(monitorVideoFrame);
   }
+  lastFrameAt=performance.now();
   playerMonitor=setInterval(checkPlayerProgress,1000);
 }
 function stopPlayerMonitor(){
+  firstRecoveredFrameAt=null;
+  lastMediaProbe=null;
   disconnectedSince=null;
   clearInterval(playerMonitor);
   if(playerFrameRequest!==undefined)player.cancelVideoFrameCallback(playerFrameRequest);
