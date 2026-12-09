@@ -2182,43 +2182,18 @@ function displayVolume(){
   $('#volume').value=muted?0:Math.round(player.volume*100);
   $('#volume').setAttribute('aria-valuetext',$('#volume').value+'%');
 }
-function startPlayerAudio(listen=!userMuted){
-  resetPlayerStart();
-  const attempt=playbackAttempt;
-  const source=player.srcObject||player.getAttribute('src');
-  if(!source)return;
-  startPlayerMonitor();
-  const current=()=>attempt===playbackAttempt&&!!watching&&source===(player.srcObject||player.getAttribute('src'));
-  let mutedFallback=false;
-  function retryMessage(){
-    if(!current()||playerHasFrame())return;
-    showPlayerStart('A imagem ainda não começou.','Reproduzir transmissão');
+async function startPlayerAudio(){
+  const v=player;
+  const stream=v.srcObject,source=v.getAttribute('src');
+  blockedAudio=false;v.volume=preferredLevel;v.muted=userMuted;displayVolume();
+  try{await v.play()}catch(error){
+    if(error.name!=='NotAllowedError'||stream!==v.srcObject||source!==v.getAttribute('src'))return;
+    blockedAudio=true;v.muted=true;displayVolume();revealPlayer();await v.play().catch(()=>{});
   }
-  function fallback(){
-    if(!current()||mutedFallback)return;
-    mutedFallback=true;
-    clearTimeout(autoplayTimer);
-    blockedAudio=true;
-    player.muted=true;
-    displayVolume();
-    player.play().then(playerDidStart).catch(retryMessage);
-  }
-  player.muted=!listen;
-  displayVolume();
-  if(!playerHasFrame())showPlayerStart('Carregando a transmissão…');
-  playerWaitTimer=setTimeout(retryMessage,8000);
-  if(listen)autoplayTimer=setTimeout(()=>{
-    if(!playerHasFrame())fallback();
-  },1800);
-  player.play().then(playerDidStart).catch(error=>{
-    if(!current()||mutedFallback)return;
-    if(listen&&error.name==='NotAllowedError')fallback();
-    else retryMessage();
-  });
 }
 function setListening(muted){
   userMuted=muted;
-  startPlayerAudio(!muted);
+  startPlayerAudio();
 }
 playerStartAction.onclick=()=>{
   if((recoveryAttempted||!hasPlayerSource())&&canReconnectViewer()){
