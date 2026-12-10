@@ -1,3 +1,5 @@
+import { bridgeAccount } from './account-bridge.mjs';
+
 const functions = '/.netlify/functions/';
 const previewTurnEndpoint = 'https://warningsignslive.netlify.app/.netlify/functions/turn-credentials';
 
@@ -48,8 +50,13 @@ export default {
       if (request.method !== 'GET') return json({ error: 'Método não permitido.' }, 405, { Allow: 'GET' });
       return turnCredentials(env);
     }
+    const accountsEnabled = env.ENABLE_NETLIFY_ACCOUNTS === '1';
+    if (path === functions + 'account-capabilities') {
+      return json({ accountsEnabled });
+    }
     if (path === functions + 'account' || path === functions + 'account-data') {
-      return json({ error: 'A prévia da Cloudflare funciona com acesso de convidado.' }, 501);
+      return accountsEnabled ? bridgeAccount(request, path) :
+        json({ error: 'A prévia da Cloudflare funciona com acesso de convidado.' }, 501);
     }
     return env.ASSETS.fetch(request);
   },
