@@ -19,16 +19,25 @@ async function turnCredentials(env) {
     upstream.searchParams.set('apiKey', METERED_API_KEY);
   }
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
   try {
-    const response = await fetch(upstream, { redirect: 'error', signal: AbortSignal.timeout(5500) });
+    const response = await fetch(upstream.href, {
+      headers: { Accept: 'application/json', 'User-Agent': 'Warning-Signs-Cloudflare-Preview/1.0' },
+      redirect: 'manual',
+      signal: controller.signal,
+    });
     if (!response.ok) return json({ error: 'O serviço TURN não respondeu.' }, 502);
     const servers = await response.json();
     if (!Array.isArray(servers) || !servers.length) {
       return json({ error: 'O serviço TURN enviou uma resposta inválida.' }, 502);
     }
     return json(servers);
-  } catch {
-    return json({ error: 'Falha ao consultar o serviço TURN.' }, 502);
+  } catch (error) {
+    const detail = METERED_API_KEY ? error.name : error.message;
+    return json({ error: 'Falha ao consultar o serviço TURN.', detail }, 502);
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
