@@ -1,3 +1,4 @@
+import { stageMedia } from './stage-media.mjs';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
@@ -5,7 +6,7 @@ const root = new URL('../', import.meta.url);
 const output = new URL('cloudflare-preview-assets/', root);
 await mkdir(output, { recursive: true });
 
-const page = await readFile(new URL('index.html', root), 'utf8');
+const page = await stageMedia(await readFile(new URL('index.html', root), 'utf8'));
 const accountStartup = "setAccountMode('login');refreshAccount();";
 if (page.split(accountStartup).length !== 2 || !page.includes('</head>')) {
   throw new Error('O HTML mudou. Confira a inicialização das contas antes de publicar a prévia.');
