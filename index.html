@@ -2185,6 +2185,7 @@ function displayVolume(){
 async function startPlayerAudio(){
   const v=player;
   const stream=v.srcObject,source=v.getAttribute('src');
+  if(stream||source)startPlayerMonitor();
   blockedAudio=false;v.volume=preferredLevel;v.muted=userMuted;displayVolume();
   try{await v.play()}catch(error){
     if(error.name!=='NotAllowedError'||stream!==v.srcObject||source!==v.getAttribute('src'))return;
