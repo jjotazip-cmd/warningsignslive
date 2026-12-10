@@ -17,5 +17,15 @@
   "keep_vars": true,
   "vars": {
     "ENABLE_NETLIFY_ACCOUNTS": "1"
-  }
+  },
+  "ratelimits": [
+    {
+      "name": "MEDIA_LIMIT",
+      "namespace_id": "2010",
+      "simple": {
+        "limit": 25,
+        "period": 60
+      }
+    }
+  ]
 }
