@@ -856,7 +856,7 @@ body.desktop-stage-fullscreen.watching-stream .room-main>#broadcast-canvas,body.
     <div class="profile-dialog-actions"><button class="alt" type="submit">Fechar</button></div>
   </form>
 </dialog>
-<script src="https://unpkg.com/@metered-ca/realtime@1/dist/index.umd.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const $=s=>document.querySelector(s);
 const showG=(s,on)=>$(s).style.display=on?'grid':'none';
@@ -1034,94 +1034,145 @@ bgm.addEventListener('pause',updateMusicButton);
 musBtn.onclick=()=>{if(bgm.paused){userPaused=false;bgm.play().catch(()=>{})}else{userPaused=true;bgm.pause()}};
 
 /* ---------- espaço (sala ou grupo) ---------- */
-const METERED_PUBLISHABLE_KEY='pk_live_726fb0a89e31f0909c1a184a50e07dade2b20e5d';
-let space=null,peer=null,peerReady=false,members={},remoteStreams={},watching=null;
-let myStream=null,sharing=false,joinGeneration=0,joinTimeoutTimer=null,chatMessages=[],sourceVideo=null,sourceObjectUrl=null,micStream=null,micActive=false;
+const MAXM=12,BEAT=6000;
+let space=null,peer=null,mySlotN=0,pollT=null,watchRetry=null,inCall=null;
+let conns={},members={},calls={},watching=null;
+let myStream=null,sharing=false,joinGeneration=0,chatMessages=[],sourceVideo=null,sourceObjectUrl=null,micStream=null,micActive=false;
 let broadcastAudio=null,micRequest=0;
 
-/* ---------- sala com sinalização Realtime da Metered ---------- */
-const state=()=>({t:'hello',repairLink:true,name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
-function sendState(){if(peer&&peer.state==='joined')peer.send(state()).catch(e=>console.warn('Não foi possível atualizar presença:',e))}
-function bcast(){sendState();renderAll()}
-function attachRemoteStream(id,stream){
-  if(watching!==id||player.srcObject===stream)return;
-  stopPlayerMonitor();
-  player.muted=true;
-  player.srcObject=stream;
-  startPlayerAudio();
+const slotId=(room,n)=>'warnsig-'+room.kind+'-'+room.code+
+  (room.kind==='grupo'&&room.channel!=='geral'?'-'+room.channel:'')+'-'+n;
+const state=()=>({t:'hello',name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
+function sendPacket(connection,packet){
+  if(!connection?.open)return;
+  try{connection.send(packet)}catch(error){console.warn('Não foi possível enviar a mensagem ao participante:',error)}
+}
+function broadcastPacket(packet){
+  Object.values(conns).forEach(connection=>sendPacket(connection,packet));
+}
+function bcast(){broadcastPacket(state());renderAll()}
+
+function requestStream(id){
+  if(watching===id&&!player.srcObject)sendPacket(conns[id],{t:'watch'});
 }
 function watch(id){
-  if(!members[id]||!members[id].sharing)return;
-  leaveWatch();watching=id;
+  if(!members[id]?.sharing||!conns[id]?.open)return;
+  leaveWatch();
+  watching=id;
   playerStage.style.display='grid';
-  waitForWatchStream('Aguardando a imagem da transmissão…',12000,true);
-  if(remoteStreams[id])attachRemoteStream(id,remoteStreams[id]);
-  bcast();playerStage.scrollIntoView({block:'nearest'});
+  showPlayerStart('Aguardando a imagem da transmissão…');
+  requestStream(id);
+  let attempts=0;
+  watchRetry=setInterval(()=>{
+    requestStream(id);
+    if(++attempts===4)showPlayerStart('A sala conectou, mas a imagem ainda não chegou.','Tentar novamente');
+  },5000);
+  bcast();
+  playerStage.scrollIntoView({block:'nearest'});
 }
 function leaveWatch(){
-  if(watching && (document.fullscreenElement||document.webkitFullscreenElement||document.body.matches('.desktop-stage-fullscreen,.player-expanded')))setStageFullscreen(false);
-  cancelLinkRepair();
-  const was=watching;watching=null;lastViewerReconnectAt=-Infinity;viewerRetryDelay=0;firstRecoveredFrameAt=null;$('#quick-full').disabled=!sharing;document.body.classList.remove('watching-stream');
-  const v=$('#v');v.srcObject=null;v.muted=true;playerStage.style.display='none';
+  const host=watching;
+  watching=null;
+  clearInterval(watchRetry);watchRetry=null;
+  const call=inCall;inCall=null;
+  if(host){
+    sendPacket(conns[host],{t:'unwatch'});
+    if(document.fullscreenElement||document.webkitFullscreenElement||player.webkitDisplayingFullscreen||
+      document.body.matches('.desktop-stage-fullscreen,.player-expanded'))setStageFullscreen(false);
+  }
+  if(call)call.close();
+  player.srcObject=null;player.muted=true;playerStage.style.display='none';
   resetPlayerStart();
-  stopPlayerMonitor();
-  if(was&&peer&&peer.state==='joined')sendState();
+  if(host)bcast();
+}
+function closeOutgoingCall(id){
+  const call=calls[id];
+  delete calls[id];
+  if(call)call.close();
 }
 function handleData(id,d){
   if(!d||!space)return;
-  if(d.t==='repair-link'){
-    repairOutgoingLink(id);
-    return;
-  }
   if(d.t==='hello'){
-    members[id]={repairLink:d.repairLink===true,name:String(d.name||'Amigo').slice(0,24),sharing:!!d.sharing,watching:d.watching||null,audio:!!d.audio,avatar:typeof d.avatar==='string'&&d.avatar.startsWith('data:image/')&&d.avatar.length<40000?d.avatar:'',bio:String(d.bio||'').slice(0,100)};
-    if(watching===id&&!members[id].sharing)leaveWatch();
-    if(watching===id&&members[id].sharing&&remoteStreams[id])attachRemoteStream(id,remoteStreams[id]);
-    renderAll();
-  }else if(d.t==='chat'&&typeof d.text==='string')addChatMessage(d.name,d.text,false,d.ts);
-}
-const streamConnections=new WeakMap();
-const roomRemotes=new WeakMap();
-const lastLinkRestart=new WeakMap();
-function repairOutgoingLink(id){
-  if(!sharing||!myStream||peer?.state!=='joined')return;
-  const pc=roomRemotes.get(peer)?.get(id)?.pc;
-  if(!pc||pc.signalingState!=='stable'||typeof pc.restartIce!=='function')return;
-  const now=performance.now();
-  if(now-(lastLinkRestart.get(pc)??-Infinity)<8000)return;
-  lastLinkRestart.set(pc,now);
-  // The SDK handles negotiationneeded and sends the new offer to this peer.
-  try{pc.restartIce()}catch{/* The viewer retains its fallback timer. */}
-}
-function wireRemote(remote){
-  const owner=peer,id=remote.id;
-  if(!roomRemotes.has(owner))roomRemotes.set(owner,new Map());
-  roomRemotes.get(owner).set(id,remote);
-  if(!members[id])members[id]={name:'Amigo',sharing:false,watching:null,audio:false,avatar:'',bio:''};
-  remote.on('stream-added',({stream,metadata})=>{
-    if(peer!==owner||(metadata?.role&&metadata.role!=='screen'))return;
-    streamConnections.set(stream,remote);
-    remoteStreams[id]=stream;
-    if(watching===id)attachRemoteStream(id,stream);
-    renderAll();
-  });
-  remote.on('stream-removed',({stream})=>{
-    if(peer!==owner||remoteStreams[id]!==stream)return;
-    delete remoteStreams[id];
+    members[id]={name:String(d.name||'Amigo').slice(0,24),sharing:!!d.sharing,
+      watching:typeof d.watching==='string'?d.watching:null,audio:!!d.audio,
+      avatar:typeof d.avatar==='string'&&d.avatar.startsWith('data:image/')&&d.avatar.length<40000?d.avatar:'',
+      bio:String(d.bio||'').slice(0,100)};
     if(watching===id){
-      if(members[id]?.sharing||remote.state==='reconnecting'||owner.state==='reconnecting'){
-        player.srcObject=null;
-        stopPlayerMonitor();
-        waitForWatchStream('Aguardando a transmissão voltar…',5000,true);
-      }else{
-        msg('A transmissão foi encerrada.');
-        leaveWatch();
-      }
+      if(!members[id].sharing)leaveWatch();
+      else requestStream(id);
     }
     renderAll();
+  }else if(d.t==='chat'&&typeof d.text==='string'){
+    addChatMessage(d.name,d.text,false,d.ts);
+  }else if(d.t==='unwatch'){
+    closeOutgoingCall(id);
+  }else if(d.t==='watch'&&sharing&&myStream&&peer?.open&&!calls[id]){
+    const call=peer.call(id,myStream);
+    if(!call)return;
+    calls[id]=call;
+    const forget=()=>{if(calls[id]===call)closeOutgoingCall(id)};
+    call.on('close',forget);
+    call.on('error',forget);
+  }
+}
+function setupConnection(connection){
+  const id=connection.peer;
+  conns[id]=connection;
+  connection.on('open',()=>{if(conns[id]===connection)sendPacket(connection,state())});
+  connection.on('data',data=>{if(conns[id]===connection)handleData(id,data)});
+  const forget=()=>{
+    if(conns[id]!==connection)return;
+    delete conns[id];
+    delete members[id];
+    closeOutgoingCall(id);
+    if(watching===id)leaveWatch();
+    renderAll();
+  };
+  connection.on('close',forget);
+  connection.on('error',forget);
+}
+function scan(){
+  if(!peer?.open||peer.disconnected)return;
+  for(let n=mySlotN+1;n<=MAXM;n++){
+    const id=slotId(space,n);
+    if(conns[id])continue;
+    const connection=peer.connect(id,{reliable:true});
+    if(!connection)continue;
+    setupConnection(connection);
+    setTimeout(()=>{
+      if(!connection.open&&conns[id]===connection){
+        delete conns[id];
+        connection.close();
+      }
+    },4000);
+  }
+}
+function answerWatch(call){
+  if(call.peer!==watching||inCall){call.close();return}
+  inCall=call;
+  call.on('stream',stream=>{
+    if(inCall!==call||watching!==call.peer)return;
+    clearInterval(watchRetry);watchRetry=null;
+    resetPlayerStart();
+    player.srcObject=stream;
+    startPlayerAudio();
+    msg('Transmissão conectada.');
   });
-  if(peer&&peer.state==='joined')peer.sendTo(id,state()).catch(()=>{});
-  renderAll();
+  call.on('close',()=>{
+    if(inCall!==call)return;
+    if(player.srcObject)leaveWatch();
+    else inCall=null;
+  });
+  call.on('error',()=>{
+    if(inCall!==call)return;
+    inCall=null;
+    call.close();
+    if(player.srcObject){
+      const host=watching;
+      watch(host);
+    }
+  });
+  call.answer();
 }
 let groupChannel='geral';
 $('#group-channel').onchange=()=>{
@@ -1146,134 +1197,99 @@ function enter(kind,code,label,channel='geral'){
   if(kind==='grupo'&&groupChannel!=='geral')$('#convite').dataset.link+='&canal='+groupChannel;
   showG('#home',false);showG('#space',true);renderAll();msg('Conectando à sala…');join();
 }
-function turnUrls(server){
-  const urls=Array.isArray(server?.urls)?server.urls:[server?.urls];
-  return urls.filter(url=>typeof url==='string'&&/^turns?:\S+$/i.test(url));
-}
-async function loadFallbackTurnServers(){
-  const controller=new AbortController();
-  const timeout=setTimeout(()=>controller.abort(),2500);
-  try{
-    const response=await fetch('/.netlify/functions/turn-credentials',{
-      cache:'no-store',signal:controller.signal
-    });
-    if(!response.ok)return [];
-    const servers=await response.json();
-    if(!Array.isArray(servers))return [];
-    return servers.flatMap(server=>{
-      const urls=turnUrls(server);
-      if(!urls.length||typeof server.username!=='string'||!server.username||
-        typeof server.credential!=='string'||!server.credential)return [];
-      return [{urls,username:server.username,credential:server.credential}];
-    });
-  }catch{
-    return [];
-  }finally{
-    clearTimeout(timeout);
-  }
-}
-function createRoomConnection(config,fallbackTurnServers){
-  const iceServers=config.iceServers??[];
-  if(fallbackTurnServers.length&&!iceServers.some(server=>turnUrls(server).length)){
-    try{
-      return new RTCPeerConnection({...config,iceServers:[...iceServers,...fallbackTurnServers]});
-    }catch{/* Use the SDK configuration if the browser rejects the fallback servers. */}
-  }
-  return new RTCPeerConnection(config);
+function claim(id){
+  return new Promise((resolve,reject)=>{
+    const candidate=new Peer(id);
+    const timeout=setTimeout(()=>fail(new Error('O servidor de conexão não respondeu.')),10000);
+    function fail(error){
+      clearTimeout(timeout);
+      candidate.off('open',opened);
+      candidate.off('error',fail);
+      candidate.destroy();
+      reject(error);
+    }
+    function opened(){
+      clearTimeout(timeout);
+      candidate.off('error',fail);
+      resolve(candidate);
+    }
+    candidate.once('open',opened);
+    candidate.once('error',fail);
+  });
 }
 async function join(){
-  clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;
-  $('#retry-connect').style.display='none';
-  const sp=space,gen=++joinGeneration;
-  if(!sp)return;
-  const MeteredPeer=window.MeteredPeer&&window.MeteredPeer.MeteredPeer;
-  if(!MeteredPeer){msg('Não foi possível carregar a conexão segura. Recarregue a página.');return}
-  if(!METERED_PUBLISHABLE_KEY||METERED_PUBLISHABLE_KEY==='COLE_AQUI_SUA_CHAVE_PK_LIVE'){
-    msg('Falta inserir a publishable key da Metered no arquivo do site.');return;
-  }
-  const fallbackTurnServers=await loadFallbackTurnServers();
-  if(space!==sp||gen!==joinGeneration)return;
-  const selectedHost=viewerReconnectPending&&watching?members[watching]:null;
-  const retainedStream=sharing?myStream:null;
-  let publishedHere=false;
-  const p=new MeteredPeer({
-    apiKey:METERED_PUBLISHABLE_KEY,
-    rtcPeerConnectionFactory:config=>createRoomConnection(config,fallbackTurnServers)
-  });
-  peer=p;peerReady=false;members=selectedHost?{[watching]:selectedHost}:{};remoteStreams={};
-  p.on('peer-joined',({peer:remote})=>{
-    if(peer!==p||space!==sp)return;
-    wireRemote(remote);
-  });
-  p.on('peer-left',({peer:remote})=>{
-    if(peer!==p)return;
-    if(roomRemotes.get(p)?.get(remote.id)!==remote)return;
-    roomRemotes.get(p).delete(remote.id);
-    delete members[remote.id];delete remoteStreams[remote.id];
-    if(watching===remote.id)leaveWatch();renderAll();
-  });
-  p.on('data',({senderPeerId,data})=>{
-    if(peer!==p||senderPeerId===p.peerId)return;
-    handleData(senderPeerId,data);
-  });
-  p.on('state-change',({to})=>{
-    if(peer!==p||space!==sp)return;
-    if(to==='joining'){peerReady=false;msg('Estabelecendo conexão com a sala…')}
-    else if(to==='reconnecting'){peerReady=false;msg('Conexão instável. Reconectando à sala…')}
-    else if(to==='joined'){clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;peerReady=true;$('#retry-connect').style.display='none';msg('Conectado à sala.');bcast()}
-    else if(to==='closed'&&sharing&&myStream&&(publishedHere||!retainedStream)){
-      void restartConnection();
-    }
-    else if(to==='closed'){peerReady=false;clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;msg('A conexão foi encerrada. Toque em “Tentar reconectar”.');$('#retry-connect').style.display='inline-flex'}
-  });
-  p.on('error',event=>{
-    if(peer!==p)return;
-    const e=event&&event.err?event.err:event;
-    peerReady=false;msg('Erro da conexão: '+errT(e));
-    if(p.state==='closed')$('#retry-connect').style.display='inline-flex';
-  });
-  joinTimeoutTimer=setTimeout(()=>{
-    if(peer!==p||space!==sp||p.state==='joined')return;
-    peerReady=false;
-    msg('A Metered não concluiu a conexão (estado: '+String(p.state||'desconhecido')+'). Verifique se a chave está ativa e permite Send e o canal warnsig-*; depois tente novamente.');
-    $('#retry-connect').style.display='inline-flex';
-  },15000);
-  try{
-    await p.join('warnsig-'+sp.kind+'-'+sp.code+(sp.kind==='grupo'&&sp.channel!=='geral'?'-'+sp.channel:''));
-    if(peer!==p||space!==sp||gen!==joinGeneration)return;
-    clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;
-    if(retainedStream&&sharing&&myStream===retainedStream){
-      if(!retainedStream.getVideoTracks().some(track=>track.readyState==='live')){
-        stop();
-        msg('A captura terminou. Compartilhe a tela novamente.');
-        return;
-      }
-      await p.addStream(retainedStream,{role:'screen',label:'Transmissão'});
-      if(peer!==p||space!==sp||gen!==joinGeneration)return;
-      publishedHere=true;
-    }
-    peerReady=true;$('#retry-connect').style.display='none';msg('Conectado à sala.');bcast();
-  }catch(e){
-    if(peer===p&&space===sp){clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;peerReady=false;msg('Falha ao conectar: '+errT(e)+'. Confira chave ativa, permissão Send e canal warnsig-*.');$('#retry-connect').style.display='inline-flex'}
-  }
-}
-async function restartConnection(){
   const room=space,generation=++joinGeneration;
-  clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;
-  const old=peer;peer=null;peerReady=false;$('#retry-connect').style.display='none';
-  if(old)await old.close().catch(()=>{});
-  if(room&&space===room&&generation===joinGeneration){
-    msg('Tentando conectar novamente…');
-    await join();
+  if(!room)return;
+  const retryButton=$('#retry-connect');
+  retryButton.style.display='none';
+  if(typeof Peer==='undefined'){
+    msg('Não foi possível carregar a conexão da sala. Recarregue a página.');
+    retryButton.style.display='inline-flex';
+    return;
   }
+  for(let n=1;n<=MAXM;n++){
+    let candidate;
+    try{candidate=await claim(slotId(room,n))}
+    catch(error){
+      if(space!==room||generation!==joinGeneration)return;
+      if(error.type==='unavailable-id')continue;
+      msg('Não foi possível conectar: '+errT(error));
+      retryButton.style.display='inline-flex';
+      return;
+    }
+    if(space!==room||generation!==joinGeneration){candidate.destroy();return}
+    peer=candidate;
+    mySlotN=n;
+    candidate.on('connection',connection=>{if(peer===candidate)setupConnection(connection);else connection.close()});
+    candidate.on('call',call=>{if(peer===candidate)answerWatch(call);else call.close()});
+    candidate.on('disconnected',()=>{
+      if(peer!==candidate)return;
+      retryButton.style.display='inline-flex';
+      msg('A conexão com o servidor da sala caiu.');
+      try{candidate.reconnect()}catch{}
+    });
+    candidate.on('open',()=>{
+      if(peer!==candidate)return;
+      retryButton.style.display='none';
+      msg('Conectado à sala.');
+      scan();bcast();
+    });
+    candidate.on('error',error=>{
+      if(peer!==candidate||error.type==='peer-unavailable')return;
+      if(candidate.disconnected||candidate.destroyed){
+        retryButton.style.display='inline-flex';
+        msg('Conexão da sala: '+errT(error));
+      }
+    });
+    msg('Conectado à sala.');
+    scan();
+    pollT=setInterval(()=>{scan();bcast()},BEAT);
+    bcast();
+    return;
+  }
+  msg('Esta sala está cheia ('+MAXM+' pessoas).');
+  retryButton.style.display='inline-flex';
+}
+function clearRoomConnection(){
+  joinGeneration++;
+  clearInterval(pollT);pollT=null;
+  leaveWatch();
+  Object.keys(calls).forEach(closeOutgoingCall);
+  const old=peer;
+  peer=null;mySlotN=0;conns={};members={};
+  if(old)old.destroy();
+}
+function restartConnection(){
+  if(!space)return;
+  clearRoomConnection();
+  renderAll();
+  msg('Conectando à sala…');
+  return join();
 }
 function teardown(){
-  clearTimeout(joinTimeoutTimer);joinTimeoutTimer=null;joinGeneration++;
-  $('#retry-connect').style.display='none';
   if(myStream)stop();else releaseMicrophone();
-  leaveWatch();members={};remoteStreams={};peerReady=false;
-  const old=peer;peer=null;
-  if(old)old.close().catch(()=>{});
+  clearRoomConnection();
+  $('#retry-connect').style.display='none';
 }
 function back(){
   if(space)finishSession();
@@ -1337,24 +1353,24 @@ function releaseMicrophone(){
   updateMicrophoneButton();
 }
 async function publishStream(stream,label){
-  if(!peer||peer.state!=='joined'){
+  if(!peer?.open){
     stream.getTracks().forEach(t=>t.stop());myStream=null;sharing=false;stopDesktopAppAudio();
     msg('A sala ainda não conectou. Aguarde ou use “Tentar reconectar”.');$('#retry-connect').style.display='inline-flex';return false;
   }
   const publisher=peer;
-  leaveWatch();myStream=stream;sharing=true;
+  leaveWatch();myStream=stream;
   const videoTrack=stream.getVideoTracks()[0];if(videoTrack)videoTrack.onended=stop;
   try{
     broadcastAudio=openBroadcastAudio(stream);
     await applyStreamQuality();
     if(myStream!==stream)return false;
-    if(peer!==publisher||publisher.state!=='joined')throw new Error('A conexão com a sala mudou.');
-    publisher.addStream(stream,{role:'screen',label});
+    if(peer!==publisher||!publisher.open)throw new Error('A conexão com a sala mudou.');
   }catch(e){
     if(myStream===stream)stop();
     msg('Não foi possível iniciar a transmissão: '+errT(e));
     return false;
   }
+  sharing=true;
   const pv=$('#pv');pv.srcObject=stream;pv.style.display='block';pv.play().catch(()=>{});
   $('#broadcast-idle').style.display='none';$('#go').style.display='none';$('#camera-start').style.display='none';$('#source-start').style.display='none';
   $('#stop').style.display='';$('#quick-stop').style.display='';$('#quick-audio').disabled=!sourceAudioTracks().length;
@@ -1383,7 +1399,7 @@ async function startVideoFile(file){
 }
 async function share(){
   if(myStream){msg('Encerre a transmissão atual antes de iniciar outra fonte.');return}
-  if(!peer||peer.state!=='joined'){msg('A sala ainda não conectou (estado: '+String(peer&&peer.state||'desconhecido')+'). Aguarde ou use “Tentar reconectar”.');$('#retry-connect').style.display='inline-flex';return}
+  if(!peer?.open){msg('A sala ainda não conectou. Aguarde ou use “Tentar reconectar”.');$('#retry-connect').style.display='inline-flex';return}
   const mode=desktopBridge?desktopAudioMode():'system';
   const mutedPids=mode==='exclude'?selectedDesktopAudioPids():[];
   const openAppPids=mode==='exclude'?allDesktopAudioPids():[];
@@ -1465,7 +1481,8 @@ async function share(){
 }
 function stop(){
   const stream=myStream;myStream=null;sharing=false;
-  if(stream){if(peer)try{peer.removeStream(stream)}catch(e){}stream.getTracks().forEach(t=>t.stop())}
+  Object.keys(calls).forEach(closeOutgoingCall);
+  if(stream)stream.getTracks().forEach(track=>track.stop());
   stopDesktopAppAudio();
   releaseMicrophone();
   closeBroadcastAudio();
@@ -1556,16 +1573,16 @@ function sendChat(){
   const input=$('#chat-input'),text=input.value.trim();
   if(!text||!space)return;
   const packet={t:'chat',name:nome(),text:text.slice(0,500),ts:Date.now()};
+  if(!peer?.open){msg('A sala ainda não conectou. A mensagem não foi enviada.');return}
   addChatMessage(packet.name,packet.text,true,packet.ts);
-  if(peer&&peer.state==='joined')peer.send(packet).catch(e=>msg('Não foi possível enviar a mensagem: '+errT(e)));
-  else{chatMessages.pop();renderChat();msg('Reconectando. A mensagem não foi enviada.');return}
+  broadcastPacket(packet);
   input.value='';
   input.focus();
 }
 function renderAll(){
   if(!space)return;
   const all=[];
-  if(peer&&peer.peerId)all.push({id:peer.peerId,name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio,me:true});
+  if(peer?.id)all.push({id:peer.id,name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio,me:true});
   Object.keys(members).forEach(id=>all.push({id,...members[id]}));
   const byId=id=>all.find(x=>x.id===id);
   const watchersOf=id=>all.filter(x=>x.watching===id);
@@ -1948,7 +1965,7 @@ $('#v').volume=.8;
 let preferredLevel=0.8, userMuted=false, blockedAudio=false, revealTimer;
 const player=$('#v'), playerStage=$('#stage');
 const playerStart=$('#player-start'),playerStartStatus=$('#player-start-status'),playerStartAction=$('#player-start-action');
-let playbackAttempt=0, playerWaitTimer, autoplayTimer;
+
 function hasPlayerSource(){return !!(player.srcObject||player.hasAttribute('src'))}
 function showPlayerStart(text,action='',audioPrompt=false){
   playerStartStatus.textContent=text;
@@ -1958,212 +1975,18 @@ function showPlayerStart(text,action='',audioPrompt=false){
   playerStart.hidden=!text&&!action;
 }
 function resetPlayerStart(){
-  playbackAttempt++;
-  clearTimeout(playerWaitTimer);
-  clearTimeout(autoplayTimer);
   blockedAudio=false;
   showPlayerStart('');
 }
 function playerHasFrame(){return !player.paused&&player.readyState>=2&&player.videoWidth>0}
 function playerDidStart(){
   if(!watching||!hasPlayerSource()||!playerHasFrame())return;
-  clearTimeout(playerWaitTimer);
-  clearTimeout(autoplayTimer);
-  if(recoveryAttempted)return;
   if(blockedAudio&&(player.srcObject?.getAudioTracks().length||!player.srcObject)){
     showPlayerStart('','Ouvir transmissão',true);
   }else showPlayerStart('');
 }
 player.addEventListener('playing',playerDidStart);
 player.addEventListener('loadeddata',playerDidStart);
-let playerMonitor, playerFrameRequest, lastFrameAt=0, lastVideoProgress=-1;
-let monitorSawFrame=false, recoveryAttempted=false;
-const stallDelay=6000;
-let lastViewerReconnectAt=-Infinity;
-let viewerRetryDelay=0;
-let firstRecoveredFrameAt=null;
-function viewerRetryRemaining(now){
-  return Math.max(0,lastViewerReconnectAt+viewerRetryDelay-now);
-}
-let viewerReconnectPending=false;
-
-function waitForWatchStream(message,delay,recover=false){
-  resetPlayerStart();
-  const id=watching;
-  showPlayerStart(message);
-  const room=space;
-  function retryMissingStream(){
-    if(space!==room||watching!==id||hasPlayerSource())return;
-    if(recover&&canReconnectViewer()){
-      const remaining=viewerRetryRemaining(performance.now());
-      if(remaining>0){playerWaitTimer=setTimeout(retryMissingStream,remaining);return}
-      void reconnectViewer();
-    }else showPlayerStart('A imagem ainda não chegou.','Reconectar à transmissão');
-  }
-  playerWaitTimer=setTimeout(retryMissingStream,delay);
-}
-function canReconnectViewer(){
-  return !!(space&&peer&&watching&&!sharing&&!viewerReconnectPending);
-}
-let pendingLinkRepair=null;
-function cancelLinkRepair(){
-  if(!pendingLinkRepair)return;
-  clearTimeout(pendingLinkRepair.timer);
-  pendingLinkRepair=null;
-}
-function reconnectViewer(){
-  if(!canReconnectViewer()||pendingLinkRepair)return;
-  if(peer.state!=='joined'||!members[watching]?.repairLink)return rejoinViewer();
-  const attempt={owner:peer,id:watching,room:space,timer:null};
-  pendingLinkRepair=attempt;
-  function fallback(){
-    if(pendingLinkRepair!==attempt)return;
-    cancelLinkRepair();
-    if(peer===attempt.owner&&space===attempt.room&&watching===attempt.id)void rejoinViewer();
-  }
-  attempt.timer=setTimeout(fallback,8000);
-  showPlayerStart('Restabelecendo a conexão com quem transmite…');
-  attempt.owner.sendTo(attempt.id,{t:'repair-link'}).catch(fallback);
-}
-async function rejoinViewer(){
-  if(!canReconnectViewer())return;
-  viewerReconnectPending=true;
-  lastViewerReconnectAt=performance.now();
-  viewerRetryDelay=Math.min(30000,Math.max(5000,viewerRetryDelay*2));
-  const room=space,id=watching;
-  player.srcObject=null;
-  stopPlayerMonitor();
-  waitForWatchStream('Reconectando à transmissão…',20000);
-  try{
-    await restartConnection();
-  }finally{
-    viewerReconnectPending=false;
-    if(space===room&&watching===id&&!hasPlayerSource()){
-      waitForWatchStream('Aguardando a transmissão voltar…',5000,true);
-    }
-  }
-}
-
-
-function recordPlayerFrame(){
-  if(pendingLinkRepair){
-    cancelLinkRepair();
-    recoveryAttempted=false;
-    playerDidStart();
-  }
-  const now=performance.now();
-  if(viewerRetryDelay){
-    if(firstRecoveredFrameAt===null||now-lastFrameAt>2000)firstRecoveredFrameAt=now;
-    if(now-firstRecoveredFrameAt>=5000){viewerRetryDelay=0;firstRecoveredFrameAt=null;}
-  }
-  lastFrameAt=now;
-  monitorSawFrame=true;
-  if(recoveryAttempted){
-    recoveryAttempted=false;
-    playerDidStart();
-  }
-}
-function monitorVideoFrame(){
-  recordPlayerFrame();
-  playerFrameRequest=player.requestVideoFrameCallback(monitorVideoFrame);
-}
-function playbackIsVisible(){
-  return !document.hidden||document.pictureInPictureElement===player||player.webkitDisplayingFullscreen;
-}
-let disconnectedSince=null;
-function viewerTransportFailed(connection,now){
-  const states=[connection?.iceConnectionState,connection?.connectionState];
-  if(states.includes('failed')||states.includes('closed'))return true;
-  if(!states.includes('disconnected')){
-    disconnectedSince=null;
-    return false;
-  }
-  disconnectedSince??=now;
-  return now-disconnectedSince>=4000;
-}
-// RTCP sender reports distinguish a quiet source from packets lost en route.
-let lastMediaProbe=null;
-async function checkInboundMedia(connection,now){
-  if(!connection?.getStats)return;
-  if(lastMediaProbe?.connection===connection&&now-lastMediaProbe.at<5000)return;
-  const previous=lastMediaProbe;
-  const probe={connection,at:now,reports:new Map()};
-  lastMediaProbe=probe;
-  try{
-    const stats=await connection.getStats();
-    if(lastMediaProbe!==probe||streamConnections.get(player.srcObject)?.pc!==connection)return;
-    for(const row of stats.values()){
-      if(row.type!=='inbound-rtp')continue;
-      const sender=stats.get(row.remoteId);
-      if(!Number.isFinite(sender?.packetsSent)||!Number.isFinite(row.packetsReceived))continue;
-      const old=previous?.connection===connection?previous.reports.get(row.id):null;
-      const stalled=old&&row.packetsReceived===old.received&&sender.packetsSent>=old.sent;
-      const since=stalled?old.since:now;
-      const initialSent=stalled?old.initialSent:sender.packetsSent;
-      probe.reports.set(row.id,{received:row.packetsReceived,sent:sender.packetsSent,since,initialSent});
-      if(now-since>=15000&&sender.packetsSent>initialSent&&canReconnectViewer()&&viewerRetryRemaining(now)===0){
-        void reconnectViewer();
-        return;
-      }
-    }
-  }catch{/* Stats may disappear while the SDK replaces the connection. */}
-}
-function checkPlayerProgress(){
-  if(!watching||!hasPlayerSource())return;
-  const now=performance.now();
-  if(!playbackIsVisible()){lastFrameAt=now;disconnectedSince=null;return}
-  const connection=streamConnections.get(player.srcObject)?.pc;
-  if(viewerTransportFailed(connection,now)&&canReconnectViewer()&&viewerRetryRemaining(now)===0){
-    void reconnectViewer();
-    return;
-  }
-  if(playerFrameRequest===undefined){
-    const progress=player.getVideoPlaybackQuality?.().totalVideoFrames??player.currentTime;
-    if(playerHasFrame()&&progress!==lastVideoProgress){
-      lastVideoProgress=progress;
-      recordPlayerFrame();
-    }
-  }
-  if(now-lastFrameAt<stallDelay)return;
-  void checkInboundMedia(connection,now);
-  // Uma tela parada pode ficar sem quadros novos enquanto o áudio continua.
-  const videoTrack=player.srcObject?.getVideoTracks?.()[0];
-  if(!player.paused&&player.readyState>=3&&!videoTrack?.muted&&videoTrack?.readyState!=='ended')return;
-  if(!recoveryAttempted){
-    recoveryAttempted=true;
-    if(blockedAudio)player.play().catch(()=>{});
-    else startPlayerAudio();
-    showPlayerStart('Tentando retomar a imagem…');
-  }else if(now-lastFrameAt>=2*stallDelay){
-    if(canReconnectViewer()&&viewerRetryRemaining(now)===0)void reconnectViewer();
-    else showPlayerStart('A imagem parou de atualizar.','Retomar transmissão');
-  }
-}
-function startPlayerMonitor(){
-  if(playerMonitor!==undefined)return;
-  if(player.requestVideoFrameCallback&&player.cancelVideoFrameCallback){
-    playerFrameRequest=player.requestVideoFrameCallback(monitorVideoFrame);
-  }
-  lastFrameAt=performance.now();
-  playerMonitor=setInterval(checkPlayerProgress,1000);
-}
-function stopPlayerMonitor(){
-  firstRecoveredFrameAt=null;
-  lastMediaProbe=null;
-  disconnectedSince=null;
-  clearInterval(playerMonitor);
-  if(playerFrameRequest!==undefined)player.cancelVideoFrameCallback(playerFrameRequest);
-  playerMonitor=playerFrameRequest=undefined;
-  monitorSawFrame=recoveryAttempted=false;
-  lastVideoProgress=-1;
-}
-document.addEventListener('visibilitychange',()=>{
-  if(playbackIsVisible()&&monitorSawFrame){
-    lastFrameAt=performance.now()-(player.paused?stallDelay:0);
-    if(player.paused)checkPlayerProgress();
-  }
-});
-
 function revealPlayer(){
   playerStage.classList.add('revealed');clearTimeout(revealTimer);
   revealTimer=setTimeout(()=>playerStage.classList.remove('revealed'),2600);
@@ -2183,31 +2006,37 @@ function displayVolume(){
   $('#volume').setAttribute('aria-valuetext',$('#volume').value+'%');
 }
 async function startPlayerAudio(){
-  const v=player;
-  const stream=v.srcObject,source=v.getAttribute('src');
-  if(stream||source)startPlayerMonitor();
-  blockedAudio=false;v.volume=preferredLevel;v.muted=userMuted;displayVolume();
-  try{await v.play()}catch(error){
-    if(error.name!=='NotAllowedError'||stream!==v.srcObject||source!==v.getAttribute('src'))return;
-    blockedAudio=true;v.muted=true;displayVolume();revealPlayer();await v.play().catch(()=>{});
+  const stream=player.srcObject;
+  if(!stream)return;
+  blockedAudio=false;
+  player.muted=userMuted;
+  displayVolume();
+  try{
+    await player.play();
+  }catch(error){
+    if(stream!==player.srcObject)return;
+    if(error.name==='NotAllowedError'&&!player.muted){
+      blockedAudio=true;
+      player.muted=true;
+      displayVolume();
+      try{await player.play()}catch{
+        if(stream===player.srcObject)showPlayerStart('Toque para iniciar a imagem.','Reproduzir transmissão');
+        return;
+      }
+    }else{
+      showPlayerStart('Toque para iniciar a imagem.','Reproduzir transmissão');
+      return;
+    }
   }
+  if(stream===player.srcObject)playerDidStart();
 }
 function setListening(muted){
   userMuted=muted;
   startPlayerAudio();
 }
 playerStartAction.onclick=()=>{
-  if((recoveryAttempted||!hasPlayerSource())&&canReconnectViewer()){
-    void reconnectViewer();
-    return;
-  }
-  if(!hasPlayerSource())return;
-  if(recoveryAttempted&&player.srcObject){
-    const stream=player.srcObject;
-    player.srcObject=null;
-    player.srcObject=stream;
-  }
-  if(recoveryAttempted)lastFrameAt=performance.now();
+  if(!watching)return;
+  if(!hasPlayerSource()){watch(watching);return}
   startPlayerAudio();
 };
 $('#som').onclick=()=>setListening(!player.muted);
