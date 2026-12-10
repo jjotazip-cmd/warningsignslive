@@ -17,5 +17,15 @@
   "keep_vars": true,
   "vars": {
     "ENABLE_NETLIFY_ACCOUNTS": "1"
-  }
+  },
+  "ratelimits": [
+    {
+      "name": "LIVEKIT_LIMIT",
+      "namespace_id": "2023",
+      "simple": {
+        "limit": 25,
+        "period": 60
+      }
+    }
+  ]
 }
