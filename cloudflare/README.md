@@ -11,3 +11,7 @@ Depois do deploy, abra o endereço `workers.dev` mostrado no painel e teste a me
 ## TURN
 
 A prévia nesses testes usa o endpoint público de credenciais TURN que já existe no site da Netlify. Nenhuma chave da conta é copiada. Para conectar o Worker diretamente à Metered, configure `METERED_APP_NAME` e o segredo `METERED_API_KEY` nas variáveis do Worker e faça um novo deploy. O cadastro e a sincronização de conta da Netlify ainda precisam de uma migração própria para a troca definitiva de endereço.
+
+## Usar as contas existentes na Cloudflare
+
+O modo convidado é o padrão. Para permitir login e sincronização com o endereço definitivo, configure a variável `ENABLE_NETLIFY_ACCOUNTS` com valor `1` no Worker e publique novamente. Os usuários precisam entrar outra vez no novo endereço, mas os grupos e perfis continuam associados à mesma conta Netlify. Antes da troca pública, teste login, recuperação dos grupos, salvamento e saída com contas de teste. Mantenha as funções e o armazenamento da Netlify em operação enquanto essa integração estiver ativa.
