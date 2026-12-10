@@ -1139,12 +1139,16 @@ function scan(){
     const connection=peer.connect(id,{reliable:true});
     if(!connection)continue;
     setupConnection(connection);
+    const closeIfPending=()=>{
+      if(connection.open||conns[id]!==connection)return;
+      delete conns[id];
+      connection.close();
+    };
     setTimeout(()=>{
-      if(!connection.open&&conns[id]===connection){
-        delete conns[id];
-        connection.close();
-      }
-    },4000);
+      if(connection.open||conns[id]!==connection)return;
+      if(connection.peerConnection?.remoteDescription)setTimeout(closeIfPending,16000);
+      else closeIfPending();
+    },6000);
   }
 }
 function answerWatch(call){
@@ -1197,9 +1201,35 @@ function enter(kind,code,label,channel='geral'){
   if(kind==='grupo'&&groupChannel!=='geral')$('#convite').dataset.link+='&canal='+groupChannel;
   showG('#home',false);showG('#space',true);renderAll();msg('Conectando à sala…');join();
 }
-function claim(id){
+async function loadRoomPeerOptions(){
+  try{
+    const response=await fetch('/.netlify/functions/turn-credentials',{
+      cache:'no-store',signal:AbortSignal.timeout(7000)
+    });
+    if(!response.ok)return;
+    const servers=await response.json();
+    if(!Array.isArray(servers))return;
+    const stunServers=[],turnServers=[];
+    for(const server of servers){
+      const urls=Array.isArray(server?.urls)?server.urls:[server?.urls];
+      const stunUrls=urls.filter(url=>typeof url==='string'&&/^stuns?:[^\s]+$/i.test(url));
+      const turnUrls=urls.filter(url=>typeof url==='string'&&/^turns?:[^\s]+$/i.test(url));
+      if(stunUrls.length)stunServers.push({urls:stunUrls});
+      if(turnUrls.length&&typeof server.username==='string'&&server.username&&
+        typeof server.credential==='string'&&server.credential){
+        turnServers.push({urls:turnUrls,username:server.username,credential:server.credential});
+      }
+    }
+    if(!turnServers.length)return;
+    if(!stunServers.length)stunServers.push({urls:'stun:stun.l.google.com:19302'});
+    return {config:{iceServers:[...stunServers,...turnServers],sdpSemantics:'unified-plan'}};
+  }catch{
+    return;
+  }
+}
+function claim(id,options){
   return new Promise((resolve,reject)=>{
-    const candidate=new Peer(id);
+    const candidate=new Peer(id,options);
     const timeout=setTimeout(()=>fail(new Error('O servidor de conexão não respondeu.')),10000);
     function fail(error){
       clearTimeout(timeout);
@@ -1227,9 +1257,13 @@ async function join(){
     retryButton.style.display='inline-flex';
     return;
   }
+  const peerOptions=await loadRoomPeerOptions();
+  if(space!==room||generation!==joinGeneration)return;
+  const connectedStatus=peerOptions?'Conectado à sala.':
+    'Conectado à sala. A conexão entre redes pode falhar sem o servidor de retransmissão.';
   for(let n=1;n<=MAXM;n++){
     let candidate;
-    try{candidate=await claim(slotId(room,n))}
+    try{candidate=await claim(slotId(room,n),peerOptions)}
     catch(error){
       if(space!==room||generation!==joinGeneration)return;
       if(error.type==='unavailable-id')continue;
@@ -1251,7 +1285,7 @@ async function join(){
     candidate.on('open',()=>{
       if(peer!==candidate)return;
       retryButton.style.display='none';
-      msg('Conectado à sala.');
+      msg(connectedStatus);
       scan();bcast();
     });
     candidate.on('error',error=>{
@@ -1261,7 +1295,7 @@ async function join(){
         msg('Conexão da sala: '+errT(error));
       }
     });
-    msg('Conectado à sala.');
+    msg(connectedStatus);
     scan();
     pollT=setInterval(()=>{scan();bcast()},BEAT);
     bcast();
