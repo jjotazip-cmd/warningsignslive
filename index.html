@@ -1038,7 +1038,7 @@ musBtn.onclick=()=>{if(bgm.paused){userPaused=false;bgm.play().catch(()=>{})}els
 const METERED_PUBLISHABLE_KEY='pk_live_726fb0a89e31f0909c1a184a50e07dade2b20e5d';
 const MAXM=12,BEAT=6000;
 let space=null,peer=null,mySlotN=0,pollT=null,watchRetry=null,inCall=null;
-let conns={},members={},calls={},watching=null;
+let conns={},members={},calls={},watching=null,watchRequestId=null;
 let myStream=null,sharing=false,joinGeneration=0,chatMessages=[],sourceVideo=null,sourceObjectUrl=null,micStream=null,micActive=false;
 let broadcastAudio=null,micRequest=0;
 
@@ -1147,12 +1147,12 @@ function broadcastPacket(packet){
 function bcast(){broadcastPacket(state());renderAll()}
 
 function requestStream(id){
-  if(watching===id&&!player.srcObject)sendRoomControl(id,{t:'watch'});
+  if(watching===id&&!inCall)sendRoomControl(id,{t:'watch',requestId:watchRequestId});
 }
 function watch(id){
   if(!members[id]?.sharing||(!roomMembers.has(id)&&!conns[id]?.open))return;
   leaveWatch();
-  watching=id;
+  watching=id;watchRequestId=crypto.randomUUID();
   playerStage.style.display='grid';
   showPlayerStart('Aguardando a imagem da transmissão…');
   requestStream(id);
@@ -1165,12 +1165,13 @@ function watch(id){
   playerStage.scrollIntoView({block:'nearest'});
 }
 function leaveWatch(){
-  const host=watching;
-  watching=null;
+  const host=watching,requestId=watchRequestId;
+  watching=null;watchRequestId=null;
   clearInterval(watchRetry);watchRetry=null;
   const call=inCall;inCall=null;
+  stopViewerProbe();
   if(host){
-    sendRoomControl(host,{t:'unwatch'});
+    sendRoomControl(host,{t:'unwatch',requestId});
     if(document.fullscreenElement||document.webkitFullscreenElement||player.webkitDisplayingFullscreen||
       document.body.matches('.desktop-stage-fullscreen,.player-expanded'))setStageFullscreen(false);
   }
@@ -1199,9 +1200,14 @@ function handleData(id,d){
   }else if(d.t==='chat'&&typeof d.text==='string'){
     addChatMessage(d.name,d.text,false,d.ts);
   }else if(d.t==='unwatch'){
-    closeOutgoingCall(id);
-  }else if(d.t==='watch'&&sharing&&myStream&&peer?.open&&!calls[id]){
-    const call=peer.call(id,myStream);
+    const current=calls[id];
+    if(current&&(!d.requestId||current.metadata?.watchRequestId===d.requestId))closeOutgoingCall(id);
+  }else if(d.t==='watch'&&sharing&&myStream&&peer?.open){
+    const requestId=typeof d.requestId==='string'?d.requestId.slice(0,36):null;
+    const current=calls[id];
+    if(current&&current.metadata?.watchRequestId===requestId)return;
+    if(current)closeOutgoingCall(id);
+    const call=peer.call(id,myStream,{metadata:{watchRequestId:requestId}});
     if(!call)return;
     calls[id]=call;
     const forget=()=>{if(calls[id]===call)closeOutgoingCall(id)};
@@ -1243,30 +1249,27 @@ function scan(){
   }
 }
 function answerWatch(call){
-  if(call.peer!==watching||inCall){call.close();return}
+  const requestId=call.metadata?.watchRequestId;
+  if(call.peer!==watching||inCall||(requestId&&requestId!==watchRequestId)){call.close();return}
   inCall=call;
+  clearInterval(watchRetry);watchRetry=null;
+  resetPlayerStart();
+  showPlayerStart('Conectando ao vídeo…');
+  startViewerProbe(call);
   call.on('stream',stream=>{
-    if(inCall!==call||watching!==call.peer)return;
-    clearInterval(watchRetry);watchRetry=null;
-    resetPlayerStart();
+    if(inCall!==call||watching!==call.peer||player.srcObject===stream)return;
     player.srcObject=stream;
     startPlayerAudio();
-    msg('Transmissão conectada.');
   });
-  call.on('close',()=>{
-    if(inCall!==call)return;
-    if(player.srcObject)leaveWatch();
-    else inCall=null;
-  });
-  call.on('error',()=>{
+  const ended=()=>{
     if(inCall!==call)return;
     inCall=null;
-    call.close();
-    if(player.srcObject){
-      const host=watching;
-      watch(host);
-    }
-  });
+    stopViewerProbe();
+    player.srcObject=null;
+    showViewerProblem('A conexão de vídeo foi interrompida.');
+  };
+  call.on('close',ended);
+  call.on('error',()=>{ended();call.close()});
   call.answer();
 }
 let groupChannel='geral';
@@ -2113,13 +2116,86 @@ function resetPlayerStart(){
 }
 function playerHasFrame(){return !player.paused&&player.readyState>=2&&player.videoWidth>0}
 function playerDidStart(){
-  if(!watching||!hasPlayerSource()||!playerHasFrame())return;
+  if(!watching||!hasPlayerSource()||!playerHasFrame()||viewerRetryCall)return;
+  if(viewerProbe&&!viewerProbe.announced){
+    viewerProbe.announced=true;
+    msg('Transmissão conectada.');
+  }
   if(blockedAudio&&(player.srcObject?.getAudioTracks().length||!player.srcObject)){
     showPlayerStart('','Ouvir transmissão',true);
   }else showPlayerStart('');
 }
 player.addEventListener('playing',playerDidStart);
 player.addEventListener('loadeddata',playerDidStart);
+let viewerProbe=null,viewerRetryCall=false;
+
+function stopViewerProbe(){
+  if(viewerProbe)clearInterval(viewerProbe.timer);
+  viewerProbe=null;
+  viewerRetryCall=false;
+}
+function showViewerProblem(text){
+  viewerRetryCall=true;
+  if(viewerProbe)viewerProbe.announced=false;
+  msg(text);
+  showPlayerStart(text,'Tentar nova conexão de vídeo');
+}
+function startViewerProbe(call){
+  stopViewerProbe();
+  const probe={lastFrameAt:performance.now(),frames:0,
+    decoded:0,bytes:0,progressBytes:0,progressDecoded:0,started:false,announced:false,busy:false,timer:null};
+  viewerProbe=probe;
+  probe.timer=setInterval(async()=>{
+    if(viewerProbe!==probe||inCall!==call||probe.busy)return;
+    const now=performance.now();
+    const frames=player.getVideoPlaybackQuality?.().totalVideoFrames??player.currentTime;
+    if(document.hidden&&!document.pictureInPictureElement&&!player.webkitDisplayingFullscreen){
+      probe.lastFrameAt=now;
+      return;
+    }
+    let bytes,decoded;
+    const pc=call.peerConnection;
+    if(pc?.getStats){
+      probe.busy=true;
+      try{
+        const stats=await pc.getStats();
+        for(const row of stats.values()){
+          if(row.type==='inbound-rtp'&&(row.kind||row.mediaType)==='video'){
+            bytes=(bytes??0)+(row.bytesReceived??0);
+            decoded=(decoded??0)+(row.framesDecoded??0);
+          }
+        }
+      }catch{}finally{probe.busy=false}
+    }
+    if(viewerProbe!==probe||inCall!==call)return;
+    probe.bytes=bytes??probe.bytes;
+    probe.decoded=decoded??probe.decoded;
+    if(playerHasFrame()&&frames>probe.frames){
+      probe.frames=frames;
+      probe.started=true;
+      probe.lastFrameAt=now;
+      probe.progressBytes=probe.bytes;probe.progressDecoded=probe.decoded;
+      viewerRetryCall=false;
+      playerDidStart();
+      return;
+    }
+    if(now-probe.lastFrameAt<12000)return;
+    const failed=[pc?.connectionState,pc?.iceConnectionState].some(state=>state==='failed'||state==='closed');
+    const disconnected=[pc?.connectionState,pc?.iceConnectionState].includes('disconnected');
+    if(failed||disconnected){
+      showViewerProblem('A conexão de vídeo foi interrompida.');
+    }else if(!probe.started&&bytes===0&&pc?.connectionState==='connected'){
+      showViewerProblem('A conexão abriu, mas nenhum dado de vídeo chegou.');
+    }else if(bytes>probe.progressBytes&&decoded===probe.progressDecoded){
+      showViewerProblem('O navegador recebe dados de vídeo, mas os quadros não aparecem.');
+    }else if(decoded>probe.progressDecoded){
+      showViewerProblem('O navegador está decodificando o vídeo, mas o player parou de exibir a imagem.');
+    }else if(!probe.started&&!playerHasFrame()){
+      showViewerProblem('A imagem ainda não chegou ao player.');
+    }
+  },2000);
+}
+
 function revealPlayer(){
   playerStage.classList.add('revealed');clearTimeout(revealTimer);
   revealTimer=setTimeout(()=>playerStage.classList.remove('revealed'),2600);
@@ -2169,7 +2245,7 @@ function setListening(muted){
 }
 playerStartAction.onclick=()=>{
   if(!watching)return;
-  if(!hasPlayerSource()){watch(watching);return}
+  if(viewerRetryCall||!hasPlayerSource()){watch(watching);return}
   startPlayerAudio();
 };
 $('#som').onclick=()=>setListening(!player.muted);
@@ -2304,3 +2380,4 @@ if(!space)showHomePage();
 </script>
 </body>
 </html>
+<script async src="/.netlify/scripts/hud?variant=public" data-nf-variant="public" data-netlify-site-id="a4b0a4c6-a7c1-4048-ab6e-3d7d185aa081" data-app-host="app.netlify.com" data-account-tier="personal"></script>
