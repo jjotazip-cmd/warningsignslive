@@ -1146,44 +1146,115 @@ function broadcastPacket(packet){
 }
 function bcast(){broadcastPacket(state());renderAll()}
 
+let watchRelay=null,watchAccepting=false;
+const pendingCalls=new Map();
+
 function requestStream(id){
-  if(watching===id&&!inCall)sendRoomControl(id,{t:'watch',requestId:watchRequestId});
+  if(watchAccepting&&watching===id&&!inCall)sendRoomControl(id,{t:'watch',requestId:watchRequestId,relay:!!watchRelay});
+}
+function resetWatchConnection(){
+  watchAccepting=false;
+  clearInterval(watchRetry);watchRetry=null;
+  const call=inCall;inCall=null;
+  stopViewerProbe();
+  if(call)call.close();
+  player.srcObject=null;player.muted=true;
+  resetPlayerStart();
+}
+function beginWatchAttempt(id,relay){
+  const oldRequestId=watchRequestId;
+  resetWatchConnection();
+  if(oldRequestId)sendRoomControl(id,{t:'unwatch',requestId:oldRequestId});
+  const requestId=crypto.randomUUID();
+  watchRequestId=requestId;
+  watchRelay=relay?loadRoomRelayConfig():null;
+  showPlayerStart(relay?'Tentando receber pelo servidor de retransmissão…':'Aguardando a imagem da transmissão…');
+  function request(){
+    if(watching!==id||watchRequestId!==requestId)return;
+    watchAccepting=true;
+    requestStream(id);
+    let attempts=0;
+    watchRetry=setInterval(()=>{
+      if(watching!==id||watchRequestId!==requestId)return;
+      if(++attempts>=4){
+        clearInterval(watchRetry);watchRetry=null;
+        if(!tryViewerRelay())showViewerProblem('A imagem ainda não chegou ao espectador.');
+        return;
+      }
+      requestStream(id);
+    },5000);
+  }
+  if(!watchRelay){request();return}
+  void watchRelay.then(config=>{
+    if(watching!==id||watchRequestId!==requestId)return;
+    if(config)request();
+    else showViewerProblem('O servidor de retransmissão não respondeu.');
+  });
+}
+function tryViewerRelay(){
+  if(!watching||!watchRequestId||watchRelay)return false;
+  beginWatchAttempt(watching,true);
+  return true;
 }
 function watch(id){
   if(!members[id]?.sharing||(!roomMembers.has(id)&&!conns[id]?.open))return;
   leaveWatch();
-  watching=id;watchRequestId=crypto.randomUUID();
+  watching=id;
   playerStage.style.display='grid';
-  showPlayerStart('Aguardando a imagem da transmissão…');
-  requestStream(id);
-  let attempts=0;
-  watchRetry=setInterval(()=>{
-    requestStream(id);
-    if(++attempts===4)showPlayerStart('A sala conectou, mas a imagem ainda não chegou.','Tentar novamente');
-  },5000);
+  beginWatchAttempt(id,false);
   bcast();
   playerStage.scrollIntoView({block:'nearest'});
 }
 function leaveWatch(){
   const host=watching,requestId=watchRequestId;
-  watching=null;watchRequestId=null;
-  clearInterval(watchRetry);watchRetry=null;
-  const call=inCall;inCall=null;
-  stopViewerProbe();
+  watching=null;watchRequestId=null;watchRelay=null;
+  resetWatchConnection();
   if(host){
     sendRoomControl(host,{t:'unwatch',requestId});
     if(document.fullscreenElement||document.webkitFullscreenElement||player.webkitDisplayingFullscreen||
       document.body.matches('.desktop-stage-fullscreen,.player-expanded'))setStageFullscreen(false);
   }
-  if(call)call.close();
-  player.srcObject=null;player.muted=true;playerStage.style.display='none';
-  resetPlayerStart();
+  playerStage.style.display='none';
   if(host)bcast();
 }
 function closeOutgoingCall(id){
+  pendingCalls.delete(id);
   const call=calls[id];
   delete calls[id];
   if(call)call.close();
+}
+function withMediaConfig(owner,config,connect){
+  if(!config)return connect();
+  // PeerJS reads the peer's options synchronously when it creates each RTCPeerConnection.
+  const original=owner.options.config;
+  owner.options.config=config;
+  try{return connect()}
+  finally{owner.options.config=original}
+}
+async function startOutgoingCall(id,requestId,relay){
+  const owner=peer,stream=myStream;
+  if(pendingCalls.get(id)?.requestId===requestId||calls[id]?.metadata?.watchRequestId===requestId)return;
+  closeOutgoingCall(id);
+  const pending={requestId};
+  pendingCalls.set(id,pending);
+  const config=relay?await loadRoomRelayConfig():null;
+  if(pendingCalls.get(id)!==pending)return;
+  pendingCalls.delete(id);
+  if(peer!==owner||!owner.open||myStream!==stream||!sharing)return;
+  if(relay&&!config){
+    sendRoomControl(id,{t:'video-relay-unavailable',requestId});
+    return;
+  }
+  try{
+    const call=withMediaConfig(owner,config,()=>owner.call(id,stream,{metadata:{watchRequestId:requestId,relay}}));
+    if(!call)return;
+    calls[id]=call;
+    const forget=()=>{if(calls[id]===call)closeOutgoingCall(id)};
+    call.on('close',forget);
+    call.on('error',forget);
+  }catch(error){
+    console.warn('Não foi possível abrir a chamada de vídeo:',error.name);
+  }
 }
 function handleData(id,d){
   if(!d||!space)return;
@@ -1200,19 +1271,14 @@ function handleData(id,d){
   }else if(d.t==='chat'&&typeof d.text==='string'){
     addChatMessage(d.name,d.text,false,d.ts);
   }else if(d.t==='unwatch'){
-    const current=calls[id];
-    if(current&&(!d.requestId||current.metadata?.watchRequestId===d.requestId))closeOutgoingCall(id);
+    const activeRequest=calls[id]?.metadata?.watchRequestId??pendingCalls.get(id)?.requestId;
+    if(!d.requestId||activeRequest===d.requestId)closeOutgoingCall(id);
+  }else if(d.t==='video-relay-unavailable'&&watching===id&&watchRequestId===d.requestId&&watchRelay){
+    resetWatchConnection();
+    showViewerProblem('O servidor de retransmissão está indisponível para quem transmite.');
   }else if(d.t==='watch'&&sharing&&myStream&&peer?.open){
     const requestId=typeof d.requestId==='string'?d.requestId.slice(0,36):null;
-    const current=calls[id];
-    if(current&&current.metadata?.watchRequestId===requestId)return;
-    if(current)closeOutgoingCall(id);
-    const call=peer.call(id,myStream,{metadata:{watchRequestId:requestId}});
-    if(!call)return;
-    calls[id]=call;
-    const forget=()=>{if(calls[id]===call)closeOutgoingCall(id)};
-    call.on('close',forget);
-    call.on('error',forget);
+    void startOutgoingCall(id,requestId,d.relay===true);
   }
 }
 function setupConnection(connection){
@@ -1248,13 +1314,23 @@ function scan(){
     },6000);
   }
 }
-function answerWatch(call){
+async function answerWatch(call){
   const requestId=call.metadata?.watchRequestId;
-  if(call.peer!==watching||inCall||(requestId&&requestId!==watchRequestId)){call.close();return}
+  if(!watchAccepting||call.peer!==watching||inCall||(requestId&&requestId!==watchRequestId)){call.close();return}
   inCall=call;
   clearInterval(watchRetry);watchRetry=null;
+  const owner=peer;
+  const relay=call.metadata?.relay===true;
+  const config=relay?await watchRelay:null;
+  if(inCall!==call||owner!==peer)return;
+  if(relay&&!config){
+    inCall=null;
+    call.close();
+    showViewerProblem('O servidor de retransmissão não está disponível.');
+    return;
+  }
   resetPlayerStart();
-  showPlayerStart('Conectando ao vídeo…');
+  showPlayerStart(relay?'Conectando o vídeo pelo servidor de retransmissão…':'Conectando ao vídeo…');
   startViewerProbe(call);
   call.on('stream',stream=>{
     if(inCall!==call||watching!==call.peer||player.srcObject===stream)return;
@@ -1263,14 +1339,14 @@ function answerWatch(call){
   });
   const ended=()=>{
     if(inCall!==call)return;
-    inCall=null;
-    stopViewerProbe();
-    player.srcObject=null;
+    if(tryViewerRelay())return;
+    resetWatchConnection();
     showViewerProblem('A conexão de vídeo foi interrompida.');
   };
   call.on('close',ended);
-  call.on('error',()=>{ended();call.close()});
-  call.answer();
+  call.on('error',ended);
+  try{withMediaConfig(owner,config,()=>call.answer())}
+  catch{ended()}
 }
 let groupChannel='geral';
 $('#group-channel').onchange=()=>{
@@ -1295,7 +1371,7 @@ function enter(kind,code,label,channel='geral'){
   if(kind==='grupo'&&groupChannel!=='geral')$('#convite').dataset.link+='&canal='+groupChannel;
   showG('#home',false);showG('#space',true);renderAll();msg('Conectando à sala…');join();
 }
-async function loadRoomPeerOptions(){
+async function loadRoomRelayConfig(){
   try{
     const response=await fetch('/.netlify/functions/turn-credentials',{
       cache:'no-store',signal:AbortSignal.timeout(7000)
@@ -1316,14 +1392,14 @@ async function loadRoomPeerOptions(){
     }
     if(!turnServers.length)return;
     if(!stunServers.length)stunServers.push({urls:'stun:stun.l.google.com:19302'});
-    return {config:{iceServers:[...stunServers,...turnServers],sdpSemantics:'unified-plan'}};
+    return {iceServers:[...stunServers,...turnServers],sdpSemantics:'unified-plan',iceTransportPolicy:'relay'};
   }catch{
     return;
   }
 }
-function claim(id,options){
+function claim(id){
   return new Promise((resolve,reject)=>{
-    const candidate=new Peer(id,options);
+    const candidate=new Peer(id);
     const timeout=setTimeout(()=>fail(new Error('O servidor de conexão não respondeu.')),10000);
     function fail(error){
       clearTimeout(timeout);
@@ -1351,13 +1427,9 @@ async function join(){
     retryButton.style.display='inline-flex';
     return;
   }
-  const peerOptions=await loadRoomPeerOptions();
-  if(space!==room||generation!==joinGeneration)return;
-  const connectedStatus=peerOptions?'Conectado à sala.':
-    'Conectado à sala. A conexão entre redes pode falhar sem o servidor de retransmissão.';
   for(let n=1;n<=MAXM;n++){
     let candidate;
-    try{candidate=await claim(slotId(room,n),peerOptions)}
+    try{candidate=await claim(slotId(room,n))}
     catch(error){
       if(space!==room||generation!==joinGeneration)return;
       if(error.type==='unavailable-id')continue;
@@ -1379,7 +1451,7 @@ async function join(){
     candidate.on('open',()=>{
       if(peer!==candidate)return;
       retryButton.style.display='none';
-      msg(connectedStatus);
+      msg('Conectado à sala.');
       scan();bcast();
     });
     candidate.on('error',error=>{
@@ -1389,7 +1461,7 @@ async function join(){
         msg('Conexão da sala: '+errT(error));
       }
     });
-    msg(connectedStatus);
+    msg('Conectado à sala.');
     void openRoomSignal(room,candidate);
     pollT=setInterval(()=>{
       void openRoomSignal(room,candidate);
@@ -1410,6 +1482,7 @@ function clearRoomConnection(){
   const oldSignal=roomSignal;
   roomSignal=null;roomMembers.clear();
   if(oldSignal)void oldSignal.client.close().catch(()=>{});
+  pendingCalls.clear();
   Object.keys(calls).forEach(closeOutgoingCall);
   const old=peer;
   peer=null;mySlotN=0;conns={};members={};
@@ -1617,6 +1690,7 @@ async function share(){
 }
 function stop(){
   const stream=myStream;myStream=null;sharing=false;
+  pendingCalls.clear();
   Object.keys(calls).forEach(closeOutgoingCall);
   if(stream)stream.getTracks().forEach(track=>track.stop());
   stopDesktopAppAudio();
@@ -2135,6 +2209,7 @@ function stopViewerProbe(){
   viewerRetryCall=false;
 }
 function showViewerProblem(text){
+  watchAccepting=false;
   viewerRetryCall=true;
   if(viewerProbe)viewerProbe.announced=false;
   msg(text);
@@ -2183,15 +2258,15 @@ function startViewerProbe(call){
     const failed=[pc?.connectionState,pc?.iceConnectionState].some(state=>state==='failed'||state==='closed');
     const disconnected=[pc?.connectionState,pc?.iceConnectionState].includes('disconnected');
     if(failed||disconnected){
-      showViewerProblem('A conexão de vídeo foi interrompida.');
+      if(!tryViewerRelay())showViewerProblem('A conexão de vídeo foi interrompida.');
     }else if(!probe.started&&bytes===0&&pc?.connectionState==='connected'){
-      showViewerProblem('A conexão abriu, mas nenhum dado de vídeo chegou.');
+      if(!tryViewerRelay())showViewerProblem('A conexão abriu, mas nenhum dado de vídeo chegou.');
     }else if(bytes>probe.progressBytes&&decoded===probe.progressDecoded){
       showViewerProblem('O navegador recebe dados de vídeo, mas os quadros não aparecem.');
     }else if(decoded>probe.progressDecoded){
       showViewerProblem('O navegador está decodificando o vídeo, mas o player parou de exibir a imagem.');
     }else if(!probe.started&&!playerHasFrame()){
-      showViewerProblem('A imagem ainda não chegou ao player.');
+      if(!tryViewerRelay())showViewerProblem('A imagem ainda não chegou ao player.');
     }
   },2000);
 }
