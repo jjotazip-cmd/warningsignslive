@@ -2,7 +2,7 @@ const path = require('node:path');
 const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell } = require('electron');
 const audio = require('./audio-router.cjs');
 
-const APP_URL = 'https://warningsignslive.netlify.app/';
+const APP_URL = 'https://warningsignslive-preview.sticky-vibraphone-a85.workers.dev/';
 const APP_ORIGIN = new URL(APP_URL).origin;
 let mainWindow;
 let pickerWindow;
