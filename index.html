@@ -857,6 +857,7 @@ body.desktop-stage-fullscreen.watching-stream .room-main>#broadcast-canvas,body.
   </form>
 </dialog>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/@metered-ca/realtime@1/dist/index.umd.js" async></script>
 <script>
 const $=s=>document.querySelector(s);
 const showG=(s,on)=>$(s).style.display=on?'grid':'none';
@@ -1034,6 +1035,7 @@ bgm.addEventListener('pause',updateMusicButton);
 musBtn.onclick=()=>{if(bgm.paused){userPaused=false;bgm.play().catch(()=>{})}else{userPaused=true;bgm.pause()}};
 
 /* ---------- espaço (sala ou grupo) ---------- */
+const METERED_PUBLISHABLE_KEY='pk_live_726fb0a89e31f0909c1a184a50e07dade2b20e5d';
 const MAXM=12,BEAT=6000;
 let space=null,peer=null,mySlotN=0,pollT=null,watchRetry=null,inCall=null;
 let conns={},members={},calls={},watching=null;
@@ -1043,20 +1045,112 @@ let broadcastAudio=null,micRequest=0;
 const slotId=(room,n)=>'warnsig-'+room.kind+'-'+room.code+
   (room.kind==='grupo'&&room.channel!=='geral'?'-'+room.channel:'')+'-'+n;
 const state=()=>({t:'hello',name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
+let roomSignal=null;
+const roomMembers=new Map();
+
+function removeRoomMember(id){
+  delete members[id];
+  closeOutgoingCall(id);
+  if(watching===id)leaveWatch();
+  renderAll();
+}
+function sendRoomMessage(packet){
+  const signal=roomSignal;
+  if(!signal?.ready||signal.client.state!=='connected')return false;
+  const {target,...data}=packet;
+  const destination=target&&roomMembers.get(target);
+  if(target&&!destination)return false;
+  const payload={...data,peerId:signal.peer.id};
+  if(payload.avatar&&new TextEncoder().encode(JSON.stringify(payload)).length>signal.maxMessageSize-512)payload.avatar='';
+  const sent=destination?signal.client.send(destination.sender,payload):signal.client.publish(signal.channel,payload);
+  sent.catch(error=>console.warn('Não foi possível enviar o sinal da sala:',error.name));
+  return true;
+}
+function sendRoomControl(id,packet){
+  if(!sendRoomMessage({...packet,target:id}))sendPacket(conns[id],packet);
+}
+function pruneRoomMembers(){
+  const now=Date.now();
+  for(const [id,member] of roomMembers){
+    if(now-member.lastSeen<30000)continue;
+    roomMembers.delete(id);
+    if(!conns[id]?.open)removeRoomMember(id);
+  }
+}
+async function openRoomSignal(room,owner){
+  const SignallingClient=window.MeteredPeer?.SignallingClient;
+  if(!SignallingClient||roomSignal)return;
+  const client=new SignallingClient({apiKey:METERED_PUBLISHABLE_KEY,reconnect:false});
+  const channel=slotId(room,1).slice(0,-2);
+  const signal={client,channel,peer:owner,sender:null,maxMessageSize:16000,ready:false};
+  roomSignal=signal;
+  const isCurrent=()=>roomSignal===signal&&space===room&&peer===owner;
+  function receive(sender,data){
+    if(!isCurrent()||sender===signal.sender||!data)return;
+    const id=data.peerId;
+    if(typeof id!=='string'||id===owner.id)return;
+    const slot=Number(id.slice(id.lastIndexOf('-')+1));
+    if(!Number.isInteger(slot)||slot<1||slot>MAXM||slotId(room,slot)!==id)return;
+    const known=roomMembers.get(id);
+    if(data.t==='hello'){
+      roomMembers.set(id,{sender,lastSeen:Date.now()});
+      handleData(id,data);
+      if(known?.sender!==sender)sendRoomMessage({...state(),target:id});
+    }else if(known?.sender===sender){
+      handleData(id,data);
+    }
+  }
+  client.on('connected',welcome=>{
+    signal.sender=welcome.peerId;
+    signal.maxMessageSize=welcome.maxMessageSize;
+  });
+  client.on('message',event=>{if(event.channel===channel)receive(event.from,event.data)});
+  client.on('direct',event=>receive(event.from,event.data));
+  client.on('presence',event=>{
+    if(!isCurrent()||event.channel!==channel)return;
+    const departed=new Set(event.left.map(member=>member.peerId));
+    for(const [id,member] of roomMembers){
+      if(!departed.has(member.sender))continue;
+      roomMembers.delete(id);
+      if(!conns[id]?.open)removeRoomMember(id);
+    }
+  });
+  client.on('state-change',({to})=>{
+    if(to!=='closed'||!isCurrent())return;
+    roomSignal=null;
+    scan();
+  });
+  try{
+    await client.connect();
+    if(!isCurrent())return;
+    await client.subscribe(channel);
+    if(!isCurrent())return;
+    signal.ready=true;
+    bcast();
+  }catch(error){
+    if(isCurrent()){
+      roomSignal=null;
+      console.warn('O canal da sala ficou indisponível:',error.name);
+      scan();
+    }
+    await client.close().catch(()=>{});
+  }
+}
+
 function sendPacket(connection,packet){
   if(!connection?.open)return;
   try{connection.send(packet)}catch(error){console.warn('Não foi possível enviar a mensagem ao participante:',error)}
 }
 function broadcastPacket(packet){
-  Object.values(conns).forEach(connection=>sendPacket(connection,packet));
+  if(!sendRoomMessage(packet))Object.values(conns).forEach(connection=>sendPacket(connection,packet));
 }
 function bcast(){broadcastPacket(state());renderAll()}
 
 function requestStream(id){
-  if(watching===id&&!player.srcObject)sendPacket(conns[id],{t:'watch'});
+  if(watching===id&&!player.srcObject)sendRoomControl(id,{t:'watch'});
 }
 function watch(id){
-  if(!members[id]?.sharing||!conns[id]?.open)return;
+  if(!members[id]?.sharing||(!roomMembers.has(id)&&!conns[id]?.open))return;
   leaveWatch();
   watching=id;
   playerStage.style.display='grid';
@@ -1076,7 +1170,7 @@ function leaveWatch(){
   clearInterval(watchRetry);watchRetry=null;
   const call=inCall;inCall=null;
   if(host){
-    sendPacket(conns[host],{t:'unwatch'});
+    sendRoomControl(host,{t:'unwatch'});
     if(document.fullscreenElement||document.webkitFullscreenElement||player.webkitDisplayingFullscreen||
       document.body.matches('.desktop-stage-fullscreen,.player-expanded'))setStageFullscreen(false);
   }
@@ -1123,16 +1217,13 @@ function setupConnection(connection){
   const forget=()=>{
     if(conns[id]!==connection)return;
     delete conns[id];
-    delete members[id];
-    closeOutgoingCall(id);
-    if(watching===id)leaveWatch();
-    renderAll();
+    if(!roomMembers.has(id))removeRoomMember(id);
   };
   connection.on('close',forget);
   connection.on('error',forget);
 }
 function scan(){
-  if(!peer?.open||peer.disconnected)return;
+  if(!peer?.open||peer.disconnected||roomSignal?.ready)return;
   for(let n=mySlotN+1;n<=MAXM;n++){
     const id=slotId(space,n);
     if(conns[id])continue;
@@ -1296,9 +1387,14 @@ async function join(){
       }
     });
     msg(connectedStatus);
-    scan();
-    pollT=setInterval(()=>{scan();bcast()},BEAT);
-    bcast();
+    void openRoomSignal(room,candidate);
+    pollT=setInterval(()=>{
+      void openRoomSignal(room,candidate);
+      pruneRoomMembers();
+      if(!roomSignal?.ready)scan();
+      bcast();
+    },BEAT);
+    scan();bcast();
     return;
   }
   msg('Esta sala está cheia ('+MAXM+' pessoas).');
@@ -1308,6 +1404,9 @@ function clearRoomConnection(){
   joinGeneration++;
   clearInterval(pollT);pollT=null;
   leaveWatch();
+  const oldSignal=roomSignal;
+  roomSignal=null;roomMembers.clear();
+  if(oldSignal)void oldSignal.client.close().catch(()=>{});
   Object.keys(calls).forEach(closeOutgoingCall);
   const old=peer;
   peer=null;mySlotN=0;conns={};members={};
