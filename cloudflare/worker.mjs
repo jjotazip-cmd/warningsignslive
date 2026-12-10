@@ -1,3 +1,4 @@
+import { serveRoomMedia } from './media-sfu.mjs';
 import { bridgeAccount } from './account-bridge.mjs';
 
 const functions = '/.netlify/functions/';
@@ -46,6 +47,7 @@ async function turnCredentials(env) {
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (path === '/api/room-media') return serveRoomMedia(request, env);
     if (path === functions + 'turn-credentials') {
       if (request.method !== 'GET') return json({ error: 'Método não permitido.' }, 405, { Allow: 'GET' });
       return turnCredentials(env);
