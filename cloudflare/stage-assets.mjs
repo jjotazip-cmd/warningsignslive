@@ -10,12 +10,21 @@ const accountStartup = "setAccountMode('login');refreshAccount();";
 if (page.split(accountStartup).length !== 2 || !page.includes('</head>')) {
   throw new Error('O HTML mudou. Confira a inicialização das contas antes de publicar a prévia.');
 }
-const guestPage = page
-  .replace(accountStartup, "setAccountMode('login');")
-  .replace('</head>', '<style>#account-button{display:none!important}</style>\n</head>');
+const cloudflarePage = page
+  .replace('id="account-button"', 'id="account-button" hidden')
+  .replace(accountStartup, `setAccountMode('login');
+fetch('/.netlify/functions/account-capabilities', { cache: 'no-store' })
+  .then(response => response.ok ? response.json() : null)
+  .then(config => {
+    if (config?.accountsEnabled) {
+      $('#account-button').hidden = false;
+      refreshAccount();
+    }
+  }).catch(() => {});`)
+  .replace('</head>', '<style>#account-button[hidden]{display:none!important}</style>\n</head>');
 const embeddedAssets = new Map();
 const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'audio/mpeg': 'mp3' };
-const stagedPage = guestPage.replace(/data:(image\/png|image\/jpeg|audio\/mpeg);base64,([A-Za-z0-9+/=]{100000,})/g,
+const stagedPage = cloudflarePage.replace(/data:(image\/png|image\/jpeg|audio\/mpeg);base64,([A-Za-z0-9+/=]{100000,})/g,
   (_, mime, base64) => {
     const bytes = Buffer.from(base64, 'base64');
     const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 24);
