@@ -1,4 +1,5 @@
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 
 const root = new URL('../', import.meta.url);
 const output = new URL('cloudflare-preview-assets/', root);
@@ -12,7 +13,23 @@ if (page.split(accountStartup).length !== 2 || !page.includes('</head>')) {
 const guestPage = page
   .replace(accountStartup, "setAccountMode('login');")
   .replace('</head>', '<style>#account-button{display:none!important}</style>\n</head>');
-await writeFile(new URL('index.html', output), guestPage);
+const embeddedAssets = new Map();
+const extensions = { 'image/png': 'png', 'image/jpeg': 'jpg', 'audio/mpeg': 'mp3' };
+const stagedPage = guestPage.replace(/data:(image\/png|image\/jpeg|audio\/mpeg);base64,([A-Za-z0-9+/=]{100000,})/g,
+  (_, mime, base64) => {
+    const bytes = Buffer.from(base64, 'base64');
+    const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+    const filename = `${hash}.${extensions[mime]}`;
+    embeddedAssets.set(filename, bytes);
+    return `/preview-assets/${filename}`;
+  });
+if (Buffer.byteLength(stagedPage) > 5 * 1024 * 1024) {
+  throw new Error('O HTML excede o limite de 5 MiB da prévia temporária.');
+}
+await mkdir(new URL('preview-assets/', output), { recursive: true });
+await Promise.all([...embeddedAssets].map(([name, bytes]) =>
+  writeFile(new URL(`preview-assets/${name}`, output), bytes)));
+await writeFile(new URL('index.html', output), stagedPage);
 
 await Promise.all([
   cp(new URL('assets/', root), new URL('assets/', output), { recursive: true }),
