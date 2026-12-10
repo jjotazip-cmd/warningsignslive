@@ -1044,7 +1044,7 @@ let broadcastAudio=null,micRequest=0;
 
 const slotId=(room,n)=>'warnsig-'+room.kind+'-'+room.code+
   (room.kind==='grupo'&&room.channel!=='geral'?'-'+room.channel:'')+'-'+n;
-const state=()=>({t:'hello',name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
+const state=()=>({t:'hello',nativeMedia:typeof RTCPeerConnection==='function',name:nome(),sharing,watching,audio:hasOutgoingAudio(),avatar:profileAvatar,bio:profileBio});
 let roomSignal=null;
 const roomMembers=new Map();
 
@@ -1150,7 +1150,10 @@ let watchRelay=null,watchAccepting=false;
 const pendingCalls=new Map();
 
 function requestStream(id){
-  if(watchAccepting&&watching===id&&!inCall)sendRoomControl(id,{t:'watch',requestId:watchRequestId,relay:!!watchRelay});
+  if(!watchAccepting||watching!==id||inCall)return;
+  const packet={t:'watch',requestId:watchRequestId,relay:!!watchRelay};
+  if(members[id]?.nativeMedia&&typeof RTCPeerConnection==='function'&&sendRoomMessage({...packet,target:id,nativeMedia:true}))return;
+  sendRoomControl(id,packet);
 }
 function resetWatchConnection(){
   watchAccepting=false;
@@ -1231,7 +1234,114 @@ function withMediaConfig(owner,config,connect){
   try{return connect()}
   finally{owner.options.config=original}
 }
-async function startOutgoingCall(id,requestId,relay){
+function createRoomMediaCall(id,metadata,offer=null){
+  const listeners=new Map();
+  const remoteCandidates=[],localCandidates=[];
+  let closed=false,descriptionSent=false,remoteReady=false;
+  let connection=null,receivedStream=null;
+  function emit(event,data){listeners.get(event)?.(data)}
+  function close(){
+    if(closed)return;
+    closed=true;
+    if(connection)connection.close();
+    emit('close');
+  }
+  function send(type,detail){
+    if(!closed)sendRoomMessage({t:type,target:id,requestId:metadata.watchRequestId,...detail});
+  }
+  function fail(error){
+    if(closed)return;
+    console.warn('Falha na negociação do vídeo:',error.name);
+    emit('error',error);
+    close();
+  }
+  async function addCandidate(candidate){
+    if(closed)return;
+    if(!remoteReady){
+      if(remoteCandidates.length<128)remoteCandidates.push(candidate);
+      return;
+    }
+    try{await connection.addIceCandidate(candidate)}
+    catch(error){if(!closed)console.warn('Um candidato de vídeo foi rejeitado:',error.name)}
+  }
+  async function setRemote(description){
+    await connection.setRemoteDescription(description);
+    while(!closed&&remoteCandidates.length){
+      try{await connection.addIceCandidate(remoteCandidates.shift())}
+      catch(error){if(!closed)console.warn('Um candidato de vídeo foi rejeitado:',error.name)}
+    }
+    remoteReady=true;
+  }
+  async function setLocal(description,type){
+    await connection.setLocalDescription(description);
+    if(closed)return;
+    const {sdp}=connection.localDescription;
+    send(type,{sdp,relay:metadata.relay});
+    descriptionSent=true;
+    for(const candidate of localCandidates.splice(0))send('rtc-media-ice',{candidate});
+  }
+  function open(config){
+    connection=new RTCPeerConnection(config);
+    connection.addEventListener('icecandidate',({candidate})=>{
+      if(!candidate||closed)return;
+      const data=candidate.toJSON();
+      if(descriptionSent)send('rtc-media-ice',{candidate:data});
+      else localCandidates.push(data);
+    });
+    connection.addEventListener('connectionstatechange',()=>{
+      if(connection.connectionState==='failed')fail(new Error('Não foi possível estabelecer a conexão de vídeo.'));
+    });
+    connection.addEventListener('track',({track,streams})=>{
+      if(closed)return;
+      if(!receivedStream)receivedStream=streams[0]||new MediaStream();
+      if(!receivedStream.getTracks().includes(track))receivedStream.addTrack(track);
+      if(track.kind==='video')emit('stream',receivedStream);
+    });
+  }
+  return {
+    peer:id,metadata,nativeMedia:true,
+    get peerConnection(){return connection},
+    on(event,listener){listeners.set(event,listener)},
+    close,
+    addCandidate,
+    async offer(stream,config){
+      try{
+        open(config);
+        for(const track of stream.getTracks())connection.addTrack(track,stream);
+        await setLocal(await connection.createOffer(),'rtc-media-offer');
+      }catch(error){fail(error)}
+    },
+    async answer(config){
+      try{
+        open(config);
+        await setRemote({type:'offer',sdp:offer});
+        if(!closed)await setLocal(await connection.createAnswer(),'rtc-media-answer');
+      }catch(error){fail(error)}
+    },
+    async acceptAnswer(sdp){
+      if(closed||connection?.signalingState!=='have-local-offer')return;
+      try{await setRemote({type:'answer',sdp})}
+      catch(error){fail(error)}
+    }
+  };
+}
+function handleRoomMedia(id,data){
+  const {t,requestId,sdp,candidate}=data;
+  if(typeof requestId!=='string')return;
+  if(t==='rtc-media-offer'){
+    if(id!==watching||requestId!==watchRequestId||inCall||typeof sdp!=='string')return;
+    void answerWatch(createRoomMediaCall(id,{watchRequestId:requestId,relay:data.relay===true},sdp));
+    return;
+  }
+  const outgoing=calls[id];
+  const call=outgoing?.metadata?.watchRequestId===requestId?outgoing:
+    id===watching&&inCall?.metadata?.watchRequestId===requestId?inCall:null;
+  if(!call?.nativeMedia)return;
+  if(t==='rtc-media-answer'&&call===outgoing&&typeof sdp==='string')void call.acceptAnswer(sdp);
+  if(t==='rtc-media-ice'&&candidate&&typeof candidate.candidate==='string')void call.addCandidate(candidate);
+}
+
+async function startOutgoingCall(id,requestId,relay,nativeMedia){
   const owner=peer,stream=myStream;
   if(pendingCalls.get(id)?.requestId===requestId||calls[id]?.metadata?.watchRequestId===requestId)return;
   closeOutgoingCall(id);
@@ -1246,12 +1356,15 @@ async function startOutgoingCall(id,requestId,relay){
     return;
   }
   try{
-    const call=withMediaConfig(owner,config,()=>owner.call(id,stream,{metadata:{watchRequestId:requestId,relay}}));
+    const metadata={watchRequestId:requestId,relay};
+    const call=nativeMedia?createRoomMediaCall(id,metadata):
+      withMediaConfig(owner,config,()=>owner.call(id,stream,{metadata}));
     if(!call)return;
     calls[id]=call;
     const forget=()=>{if(calls[id]===call)closeOutgoingCall(id)};
     call.on('close',forget);
     call.on('error',forget);
+    if(call.nativeMedia)void call.offer(stream,config??owner.options.config);
   }catch(error){
     console.warn('Não foi possível abrir a chamada de vídeo:',error.name);
   }
@@ -1260,7 +1373,7 @@ function handleData(id,d){
   if(!d||!space)return;
   if(d.t==='hello'){
     members[id]={name:String(d.name||'Amigo').slice(0,24),sharing:!!d.sharing,
-      watching:typeof d.watching==='string'?d.watching:null,audio:!!d.audio,
+      watching:typeof d.watching==='string'?d.watching:null,audio:!!d.audio,nativeMedia:d.nativeMedia===true,
       avatar:typeof d.avatar==='string'&&d.avatar.startsWith('data:image/')&&d.avatar.length<40000?d.avatar:'',
       bio:String(d.bio||'').slice(0,100)};
     if(watching===id){
@@ -1278,7 +1391,10 @@ function handleData(id,d){
     showViewerProblem('O servidor de retransmissão está indisponível para quem transmite.');
   }else if(d.t==='watch'&&sharing&&myStream&&peer?.open){
     const requestId=typeof d.requestId==='string'?d.requestId.slice(0,36):null;
-    void startOutgoingCall(id,requestId,d.relay===true);
+    const nativeMedia=d.nativeMedia===true&&roomSignal?.ready&&roomMembers.has(id)&&typeof RTCPeerConnection==='function';
+    void startOutgoingCall(id,requestId,d.relay===true,nativeMedia);
+  }else if(d.t==='rtc-media-offer'||d.t==='rtc-media-answer'||d.t==='rtc-media-ice'){
+    handleRoomMedia(id,d);
   }
 }
 function setupConnection(connection){
@@ -1345,8 +1461,10 @@ async function answerWatch(call){
   };
   call.on('close',ended);
   call.on('error',ended);
-  try{withMediaConfig(owner,config,()=>call.answer())}
-  catch{ended()}
+  try{
+    if(call.nativeMedia)void call.answer(config??owner.options.config);
+    else withMediaConfig(owner,config,()=>call.answer());
+  }catch{ended()}
 }
 let groupChannel='geral';
 $('#group-channel').onchange=()=>{
@@ -2455,4 +2573,5 @@ if(!space)showHomePage();
 </script>
 </body>
 </html>
+<script async src="/.netlify/scripts/hud?variant=public" data-nf-variant="public" data-netlify-site-id="a4b0a4c6-a7c1-4048-ab6e-3d7d185aa081" data-app-host="app.netlify.com" data-account-tier="personal"></script>
 <script async src="/.netlify/scripts/hud?variant=public" data-nf-variant="public" data-netlify-site-id="a4b0a4c6-a7c1-4048-ab6e-3d7d185aa081" data-app-host="app.netlify.com" data-account-tier="personal"></script>
