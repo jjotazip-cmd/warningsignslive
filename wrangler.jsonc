@@ -1,0 +1,15 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration-schema.json",
+  "name": "warningsignslive-preview",
+  "main": "cloudflare/worker.mjs",
+  "compatibility_date": "2025-08-01",
+  "workers_dev": true,
+  "build": {
+    "command": "node cloudflare/stage-assets.mjs"
+  },
+  "assets": {
+    "directory": "./cloudflare-preview-assets",
+    "binding": "ASSETS",
+    "run_worker_first": ["/.netlify/functions/*"]
+  }
+}
